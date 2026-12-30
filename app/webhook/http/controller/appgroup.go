@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/w7panel/w7panel-sitemanager/app/application/logic"
 	"github.com/w7panel/w7panel-sitemanager/common/dao"
+	"github.com/w7panel/w7panel-sitemanager/common/helper"
 	abstractController "github.com/we7coreteam/w7-rangine-go/v2/src/http/controller"
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,21 +17,15 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
+const groupAPI = "w7panel.com"
+
 type appGroupObject struct {
-	Metadata struct {
-		Name        string            `json:"name"`
-		Namespace   string            `json:"namespace"`
-		Labels      map[string]string `json:"labels"`
-		Annotations map[string]string `json:"annotations"`
-	} `json:"metadata"`
-	Spec struct {
-		Type      string `json:"type"`
-		Identifie string `json:"identifie"`
-		Title     string `json:"title"`
-	} `json:"spec"`
+	metav1.TypeMeta `json:",inline"`
+	Metadata        metav1.ObjectMeta `json:"metadata"`
 }
 
 type AppGroup struct {
+	RemoveSiteRootDir bool
 	abstractController.Abstract
 }
 
@@ -55,10 +50,10 @@ func (c AppGroup) Delete(ctx *gin.Context) {
 		UID:     review.Request.UID,
 		Allowed: true,
 	}
-	if review.Request.DryRun == nil || !*review.Request.DryRun {
+	if isGroupDelete(review.Request) {
 		req := *review.Request
 		go func() {
-			if _, err := handleDelete(&req); err != nil {
+			if err := c.handleDelete(&req); err != nil {
 				slog.Error("handle appgroup delete webhook error", "err", err)
 			}
 		}()
@@ -73,21 +68,41 @@ func (c AppGroup) Delete(ctx *gin.Context) {
 	})
 }
 
-func handleDelete(req *admissionv1.AdmissionRequest) ([]string, error) {
+func isGroupDelete(req *admissionv1.AdmissionRequest) bool {
+	return req != nil && req.Operation == admissionv1.Delete && (req.DryRun == nil || !*req.DryRun) &&
+		req.Namespace == "" && req.SubResource == "" && req.Resource == (metav1.GroupVersionResource{Group: groupAPI, Version: "v1alpha1", Resource: "appgroups"})
+}
+
+func deletedGroup(req *admissionv1.AdmissionRequest, namespace string) (string, error) {
+	if !isGroupDelete(req) {
+		return "", nil
+	}
 	group, err := decodeAppGroup(req.OldObject)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	if group.Metadata.Name == "" {
-		return nil, fmt.Errorf("appgroup oldObject metadata.name is empty")
+	meta := group.Metadata
+	if group.APIVersion != groupAPI+"/v1alpha1" || group.Kind != "AppGroup" || meta.Namespace != "" || meta.Name == "" || meta.Name != req.Name || meta.UID == "" {
+		return "", fmt.Errorf("invalid AppGroup delete identity")
 	}
+	if namespace == "" || meta.Labels["w7panel.com/namespace"] != namespace {
+		return "", nil
+	}
+	return meta.Name, nil
+}
 
-	count, err := deleteSitesByAppGroup(group.Metadata.Name)
-	if err != nil {
-		return nil, err
+func (c AppGroup) handleDelete(req *admissionv1.AdmissionRequest) error {
+	namespace := helper.SiteNamespace()
+	name, err := deletedGroup(req, namespace)
+	if err != nil || name == "" {
+		return err
 	}
-	slog.Info("handled appgroup delete", "namespace", group.Metadata.Namespace, "name", group.Metadata.Name, "sites", count)
-	return nil, nil
+	count, err := deleteSitesByAppGroup(name, c.RemoveSiteRootDir)
+	if err != nil {
+		return err
+	}
+	slog.Info("handled appgroup delete", "namespace", namespace, "name", name, "sites", count)
+	return nil
 }
 
 func decodeAppGroup(raw runtime.RawExtension) (appGroupObject, error) {
@@ -101,7 +116,7 @@ func decodeAppGroup(raw runtime.RawExtension) (appGroupObject, error) {
 	return group, nil
 }
 
-func deleteSitesByAppGroup(appGroupName string) (int, error) {
+func deleteSitesByAppGroup(appGroupName string, removeDirectory bool) (int, error) {
 	sites, err := dao.Q.Site.Find()
 	if err != nil {
 		return 0, err
@@ -112,7 +127,7 @@ func deleteSitesByAppGroup(appGroupName string) (int, error) {
 		if site.Ext.K8sAppName != appGroupName {
 			continue
 		}
-		if err := (logic.Site{}).DeleteSite(*site, true); err != nil {
+		if err := (logic.Site{}).DeleteSite(*site, removeDirectory); err != nil {
 			return deletedCount, err
 		}
 		deletedCount++

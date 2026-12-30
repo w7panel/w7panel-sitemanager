@@ -39,7 +39,7 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
-  name: {{ $fullname }}-appgroup-delete
+  name: {{ if ne $namespace "default" }}{{ $namespace }}.{{ end }}{{ $fullname }}-appgroup-delete
   labels:
     {{- include "site-manager.labels" . | nindent 4 }}
   annotations:
@@ -56,19 +56,20 @@ webhooks:
         port: {{ .Values.webhook.port }}
     failurePolicy: {{ .Values.webhook.failurePolicy }}
     matchPolicy: Equivalent
-    namespaceSelector: {}
-    objectSelector: {}
+    objectSelector:
+      matchLabels:
+        w7panel.com/namespace: {{ $namespace | quote }}
     reinvocationPolicy: Never
     rules:
       - operations:
           - DELETE
         apiGroups:
-          - w7panel.w7.com
+          - w7panel.com
         apiVersions:
           - v1alpha1
         resources:
           - appgroups
-        scope: Namespaced
+        scope: Cluster
     sideEffects: NoneOnDryRun
     timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
 {{- end }}

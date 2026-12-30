@@ -15,11 +15,11 @@ func (p Provider) Register(server *httpServer.Server, config *viper.Viper) {
 		return
 	}
 
-	p.RegisterHttpRoutes(server)
+	p.RegisterHttpRoutes(server, config.GetBool("setting.webhook.remove_site_root_dir"))
 }
 
-func (p Provider) RegisterHttpRoutes(server *httpServer.Server) {
+func (p Provider) RegisterHttpRoutes(server *httpServer.Server, removeRoot bool) {
 	server.RegisterRouters(func(engine *gin.Engine) {
-		engine.POST("/webhook/appgroups/del", controller.AppGroup{}.Delete)
+		engine.POST("/webhook/appgroups/del", controller.AppGroup{RemoveSiteRootDir: removeRoot}.Delete)
 	})
 }

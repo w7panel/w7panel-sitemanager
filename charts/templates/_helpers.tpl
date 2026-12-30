@@ -33,7 +33,17 @@ Create chart name and version as used by the chart label.
 {{/*
 Common labels
 */}}
+{{- define "site-manager.groupName" -}}
+{{- $name := .Release.Name -}}
+{{- if and .Release.Namespace (ne .Release.Namespace "default") -}}
+{{- $name = printf "%s.%s" .Release.Namespace $name -}}
+{{- end -}}
+{{- if gt (len $name) 63 -}}{{ fail "AppGroup name exceeds the 63 character label limit" }}{{- end -}}
+{{- $name -}}
+{{- end }}
+
 {{- define "site-manager.labels" -}}
+w7panel.com/group-name: {{ include "site-manager.groupName" . | quote }}
 helm.sh/chart: {{ include "site-manager.chart" . }}
 {{ include "site-manager.selectorLabels" . }}
 {{- if .Chart.AppVersion }}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/w7panel/w7panel-sitemanager/common/accessor"
+	"github.com/w7panel/w7panel-sitemanager/common/helper"
 	"github.com/w7panel/w7panel-sitemanager/common/service/site_manager"
 	"github.com/we7coreteam/w7-rangine-go/v2/src/console"
 )
@@ -143,7 +144,7 @@ func normalizeCreateSiteArgs(argsValue appCommandArgs) (appCommandArgs, error) {
 func buildSiteExt(argsValue appCommandArgs) accessor.SiteExt {
 	return accessor.SiteExt{
 		AppIdentify: argsValue.AppName,
-		K8sAppName:  argsValue.K8sAppName,
+		K8sAppName:  helper.SiteGroup(argsValue.K8sAppName),
 	}
 }
 
@@ -172,7 +173,7 @@ func resolveEnvironmentId(siteManagerService site_manager.SiteManagerService, si
 
 func getSiteManagerService(accessToken string) (site_manager.SiteManagerService, error) {
 	service := site_manager.SiteManagerService{
-		BaseUrl: "http://w7-sitemanager-site-manager.default.svc.cluster.local:8000",
+		BaseUrl: "http://w7-sitemanager-site-manager." + helper.SiteNamespace() + ".svc.cluster.local:8000",
 	}
 	token, err := service.LoginFromW7Panel(accessToken)
 	if err != nil {
@@ -191,5 +192,5 @@ func isSameSiteEnvironment(environment site_manager.SiteEnvironmentResp, argsVal
 }
 
 func getDesiredEnvironmentGroup(argsValue appCommandArgs) string {
-	return strings.ReplaceAll(argsValue.AppName, "_", "-")
+	return helper.SiteGroup(argsValue.AppName)
 }

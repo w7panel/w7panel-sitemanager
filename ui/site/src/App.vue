@@ -1,29 +1,43 @@
 <template>
     <el-config-provider :locale="locale" style="min-height:100%;">
-        <router-view v-if="authReady"></router-view>
+        <el-alert v-if="loadError" type="error" :closable="false" :title="loadError">
+            <el-button @click="load">重试</el-button>
+        </el-alert>
+        <router-view v-else-if="manager" :manager="manager"></router-view>
     </el-config-provider>
 </template>
 
 <script>
 import locale from 'element-plus/es/locale/lang/zh-cn'
 import myAxios from './utils'
+import panelAxios from './utils/panel'
+import { loadManager } from '../../appgroup.mjs'
 import { getWujieAccessToken, setSiteManagerToken } from './utils/auth-token'
 
 export default {
     data() {
         return {
             locale,
-            authReady: false
+            manager: null,
+            loadError: ''
         }
     },
     async created(){
       window.$wujie?.bus.$on("routeChange",  (path) => {
         this.$router.push(path)
       });
-      await this.loginWithWujieAccessToken()
-      this.authReady = true
+      await this.load()
 	},
     methods: {
+        async load() {
+            this.loadError = ''
+            try {
+                await this.loginWithWujieAccessToken()
+                this.manager = await loadManager(panelAxios, window.$wujie?.props)
+            } catch (error) {
+                this.loadError = error.response?.data?.message || error.message || '获取站点管理应用组失败'
+            }
+        },
         async loginWithWujieAccessToken() {
             const accessToken = getWujieAccessToken()
             if (!accessToken) {

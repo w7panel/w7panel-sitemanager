@@ -159,10 +159,12 @@
 <script>
 import myAxios from "@/utils/index";
 import panelAxios from "@/utils/panel"
+import { deploymentGroup, environmentMetadata, createEnvironmentCopy, environmentTargets, deletionTarget, removeTarget } from '../../../appgroup.mjs'
 import TooltipButton from "@/components/TooltipButton.vue"
-import { reloadEnvironment, envLog, terminal, getPods, fillData, emitWujieEvent, getEnvironmentStatus } from "./utils"
+import { environmentActions, environmentState, fillData, emitWujieEvent, getEnvironmentStatus } from "./utils"
 export default {
   name: "zpk_registry",
+  props: { manager: { type: Object, required: true } },
   data() {
     return {
       versionLoading: false,
@@ -233,7 +235,11 @@ export default {
     updateEnvironmentItem(item, deployment, pods) {
       item.imageName = deployment?.spec?.template?.spec?.containers?.[0]?.image || ''
       item.containers = deployment?.spec?.template?.spec?.containers || []
-      item.group = deployment?.metadata?.annotations?.["w7.cc/group-name"] || ''
+      const binding = deploymentGroup(deployment)
+      item.recordGroup ??= item.group
+      item.group = item.recordGroup === binding ? binding : ''
+      item.workloadCreatedAt = deployment?.metadata?.creationTimestamp
+      item.workloadUid = deployment?.metadata?.uid
       item.status = deployment ? getEnvironmentStatus(deployment, pods) : 0
       return item
     },
@@ -244,10 +250,7 @@ export default {
       }
 
       const timer = setInterval(() => {
-        Promise.allSettled([
-          panelAxios.get('/apis/apps/v1/namespaces/default/deployments/' + item.app_name.replace(/_/g, '-')),
-          getPods(item.app_name.replace(/_/g, '-'))
-        ]).then(([deploymentRes, podRes]) => {
+        environmentState(this.manager, item).catch(() => ({})).then(({ deployment, pods }) => {
           if (fetchVersion !== this.environmentStatusFetchVersion) {
             if (this.environmentStatusTimers[key] === timer) {
               clearInterval(timer)
@@ -256,8 +259,6 @@ export default {
             return
           }
 
-          const deployment = deploymentRes?.status === 'fulfilled' ? deploymentRes.value?.data : null
-          const pods = podRes?.status === 'fulfilled' ? podRes.value?.data?.items || [] : []
           const status = deployment ? getEnvironmentStatus(deployment, pods) : 0
 
           if (status !== 2) {
@@ -276,21 +277,7 @@ export default {
       }, 3000)
       this.environmentStatusTimers[key] = timer
     },
-    terminal(row) {
-      getPods(row.app_name.replace(/_/g, '-')).then(res => {
-        terminal(row.app_name.replace(/_/g, '-'), res.data.items[0].metadata.name)
-      })
-    },
-    envLog(row) {
-      getPods(row.app_name.replace(/_/g, '-')).then(res => {
-        envLog(res.data.items[0].metadata.name, res.data.items[0].spec.containers[0].name, res.data.items[0].spec.containers)
-      })
-    },
-    reloadEnvironment(row) {
-      reloadEnvironment(row.app_name.replace(/_/g, '-')).then(() => {
-        this.$message.success('重启成功')
-      })
-    },
+    ...environmentActions,
     add() {
       this.createForm.name = ''
       this.createForm.version = ''
@@ -312,15 +299,12 @@ export default {
           ...this.createForm
         }
 
-        const version_name = await this.copy(this.type.replace(/_/g, "-"), this.createForm.version)
-
-        if (!version_name) {
-          this.$message.error('创建环境失败')
+        try {
+          data.app_name = await this.copy(this.type, this.createForm.version)
+        } catch (error) {
+          this.$message.error(error.response?.data?.message || error.message || '创建环境失败')
           return
         }
-
-        data.app_name = version_name
-
 
         myAxios.post('/api/environment/create', { ...data, nginx_vhost_template: this.nginxVhostTemplate, title: this.createForm.name + '-' + this.createForm.version, language: this.appLanguage || this.createForm.name, group: this.appGroup }).then(() => {
           this.createVisible = false
@@ -365,16 +349,16 @@ export default {
         this.versionLoading = false
         this.notInstalled = true
       } else {
-        this.appGroup = res.data.metadata.annotations['w7.cc/group-name']
-        const manifest = res.data.spec.template.metadata.annotations
+        this.appGroup = deploymentGroup(res.data)
+        const manifest = environmentMetadata(res.data)
 
-        const versionList = manifest['w7.cc/image_version'].split(',') || []
+        const versionList = manifest['image_version']?.split(',') || []
 
         this.environmentVersionList = versionList
-        this.versionImageTemplate = manifest['w7.cc/image_template']
-        this.defaultVersion = manifest['w7.cc/image_version_default']
-        this.nginxVhostTemplate = manifest['w7.cc/nginx_vhost_template']
-        this.appLanguage = manifest['w7.cc/image_language']
+        this.versionImageTemplate = manifest['image_template']
+        this.defaultVersion = manifest['image_version_default']
+        this.nginxVhostTemplate = manifest['nginx_vhost_template']
+        this.appLanguage = manifest['image_language']
         this.versionLoading = false
         this.notInstalled = false
 
@@ -384,7 +368,7 @@ export default {
       return app_name + (version ? '_' + version.replace(/\./g, '') : '')
     },
     getAppConfig(app_name, version) {
-      return panelAxios.get("/apis/apps/v1/namespaces/default/deployments/" + this.getVersionIdentifie(app_name, version).replace(/_/g, '-'))
+      return panelAxios.get(this.manager.paths.deployments + '/' + this.getVersionIdentifie(app_name, version).replace(/_/g, '-'))
     },
     checkEnvironmentStatus(name) {
       return new Promise((resolve) => {
@@ -404,14 +388,14 @@ export default {
           this.checkEnvironmentStatus(this.type).then(status => {
             if (status !== 1) {
               clearInterval(timer)
-              this.appGroup = status.data.metadata.annotations['w7.cc/group-name']
-              const manifest = status.data.spec.template.metadata.annotations
-              const versionList = manifest['w7.cc/image_version'].split(',') || []
+              this.appGroup = deploymentGroup(status.data)
+              const manifest = environmentMetadata(status.data)
+              const versionList = manifest['image_version']?.split(',') || []
               this.environmentVersionList = versionList
-              this.versionImageTemplate = manifest['w7.cc/image_template']
-              this.defaultVersion = manifest['w7.cc/image_version_default']
-              this.nginxVhostTemplate = manifest['w7.cc/nginx_vhost_template']
-              this.appLanguage = manifest['w7.cc/image_language']
+              this.versionImageTemplate = manifest['image_template']
+              this.defaultVersion = manifest['image_version_default']
+              this.nginxVhostTemplate = manifest['nginx_vhost_template']
+              this.appLanguage = manifest['image_language']
               this.versionLoading = false
               this.notInstalled = false
               res()
@@ -421,7 +405,9 @@ export default {
       })
     },
     changeStatus(row, replicas) {
-      panelAxios.patch("/apis/apps/v1/namespaces/default/deployments/" + row.app_name.replace(/_/g, '-'), {
+      if (!row.workloadUid || !row.group) return this.$message.error('无法确认环境所属应用组')
+      panelAxios.patch(this.manager.paths.deployments + '/' + row.app_name.replace(/_/g, '-'), {
+        metadata: { uid: row.workloadUid },
         spec: {
           replicas
         }
@@ -464,7 +450,7 @@ export default {
       ]
     },
     applyPersistentRootfsAnnotation(data, sourceAnnotations, siteManagerData) {
-      const disabled = String(sourceAnnotations?.['w7.cc/system-reboot-restore'] || '').toLowerCase() === 'false'
+      const disabled = String(sourceAnnotations?.['app.w7panel.com/system-reboot-restore'] ?? sourceAnnotations?.['w7.cc/system-reboot-restore'] ?? '').toLowerCase() === 'false'
       const podSpec = data?.spec?.template?.spec
       if (podSpec && disabled) {
         podSpec.runtimeClassName = 'sysbox-runc'
@@ -476,116 +462,39 @@ export default {
       if (!annotations || !disabled || !containerName || !pvcName) return
       annotations['sysbox/rootfs-rw-layer'] = JSON.stringify([{ name: containerName, volumeName: pvcName, path: `www/server/${containerName}/system`, persistentSpecialMounts: true }])
     },
-    copy(app_name, version) {
-      let name
-      return new Promise((resolve) => {
-        panelAxios.get("/apis/apps/v1/namespaces/default/deployments/" + app_name.replace(/_/g, '-')).then(async res => {
-          if (!res?.data) { return }
-          let data = res?.data;
-          const sourceAnnotations = data?.spec?.template?.metadata?.annotations || {}
-          const autoFillRules = this.getAutoFillRules(data)
-          let siteManagerData
-          if (autoFillRules) {
-            siteManagerData = await this.getAppConfig((window.$wujie?.props?.group || window.$wujie?.props?.releaseName) + '-site-manager')
-            data = fillData(data, autoFillRules, siteManagerData.data)
-          }
-
-          name = this.getVersionIdentifie(app_name, version).replace(/_/g, '-') + '-' + this.createName(4);
-          data.metadata.name = name;
-          data.metadata.labels.app = name;
-          data.metadata.annotations['w7.cc/create-svc'] = 'true';
-          data.metadata.annotations.title = name;
-          data?.spec?.selector?.matchLabels && (data.spec.selector.matchLabels.app = name);
-          data?.spec?.template?.metadata?.labels && (data.spec.template.metadata.labels.app = name);
-          data?.spec?.template?.spec?.containers?.[0]?.name && (data.spec.template.spec.containers[0].name = name)
-          this.applyPersistentRootfsAnnotation(data, sourceAnnotations, siteManagerData?.data)
-
-          data?.spec?.template?.spec?.containers?.[0]?.image && (data.spec.template.spec.containers[0].image = this.versionImageTemplate.replace('{version}', version))
-
-          if (data.spec.template.spec.containers[0].env) {
-            data.spec.template.spec.containers[0].env = data.spec.template.spec.containers[0].env.map(item => {
-              if (item.name === 'METADATA_NAME') {
-                return {
-                  name: 'METADATA_NAME',
-                  value: name
-                }
-              }
-              return item
-            })
-          }
-
-          data?.spec?.template?.spec && (data.spec.template.spec.affinity = {
-            "podAffinity": {
-              "requiredDuringSchedulingIgnoredDuringExecution": [
-                {
-                  "labelSelector": {
-                    "matchExpressions": [
-                      {
-                        "key": "w7.cc/identifie",
-                        "operator": "In",
-                        "values": [
-                          "w7-sitemanager"
-                        ]
-                      }
-                    ]
-                  },
-                  "topologyKey": "kubernetes.io/hostname"
-                }
-              ]
-            }
-          })
-
-          delete data.metadata.resourceVersion;
-          delete data.metadata.generation;
-          delete data.metadata.creationTimestamp;
-          delete data.metadata.uid;
-          delete data.status;
-          return data
-        }).then(data => {
-          if (!data) { return }
-          panelAxios.post("/apis/apps/v1/namespaces/default/deployments", data)
-          resolve(name)
-        }).catch(() => {
-          resolve(false)
-        })
-      })
-    },
-    async deleteEnvironmentResources(row) {
-      const appName = row.app_name?.replace(/_/g, '-')
-      if (!appName) {
-        return
+    async copy(app_name, version) {
+      let data = (await this.getAppConfig(app_name)).data
+      if (!data) throw new Error('未找到环境模板')
+      const sourceAnnotations = data?.spec?.template?.metadata?.annotations || {}
+      const autoFillRules = this.getAutoFillRules(data)
+      let siteManagerData
+      if (autoFillRules) {
+        siteManagerData = await this.getAppConfig(this.manager.manager)
+        data = fillData(data, autoFillRules, siteManagerData.data)
       }
 
-      const resources = [
-        {
-          name: '环境应用',
-          request: panelAxios.delete("/apis/apps/v1/namespaces/default/deployments/" + appName)
-        },
-        {
-          name: '环境服务',
-          request: panelAxios.delete("/api/v1/namespaces/default/services/" + appName + '-lb')
-        }
-      ]
-      const results = await Promise.all(resources.map(item => {
-        return item.request.then(() => {
-          return { name: item.name, error: null }
-        }).catch(error => {
-          return { name: item.name, error }
-        })
-      }))
-      const failed = results.filter(item => item.error && item.error?.response?.status !== 404)
-      if (failed.length > 0) {
-        throw new Error(failed.map(item => item.name).join('、') + '清理失败')
-      }
+      const name = this.getVersionIdentifie(app_name, version).replace(/_/g, '-') + '-' + this.createName(4);
+      data.metadata.name = name;
+      data.metadata.annotations ||= {}
+      data.metadata.annotations.title = name
+      data?.spec?.template?.spec?.containers?.[0]?.name && (data.spec.template.spec.containers[0].name = name)
+      this.applyPersistentRootfsAnnotation(data, sourceAnnotations, siteManagerData?.data)
+
+      data?.spec?.template?.spec?.containers?.[0]?.image && (data.spec.template.spec.containers[0].image = this.versionImageTemplate.replace('{version}', version))
+
+      return createEnvironmentCopy(panelAxios, this.manager, data, this.appGroup)
     },
     async del(row) {
       let environmentDeleted = false
       try {
+        const resources = await environmentTargets(panelAxios, row, this.manager)
+        const target = await deletionTarget(panelAxios, row.group, this.manager, row)
         await myAxios.post('/api/environment/delete', {
           id: row.id
         })
         environmentDeleted = true
-        await this.deleteEnvironmentResources(row)
+        for (const resource of resources) await removeTarget(panelAxios, resource)
+        if (target) await this.checkLanguage(row.group, target)
         this.$message.success('删除成功');
       } catch (error) {
         const message = error?.response?.data?.error || error?.message || '删除失败'
@@ -593,28 +502,30 @@ export default {
       } finally {
         if (environmentDeleted) {
           this.getData(1, true);
-          this.checkLanguage(row.group)
         }
       }
     },
     config(row) {
+      if (!row.group) return this.$message.error('无法确认环境所属应用组')
       const formatIMageName = row.imageName.replace(/\//g, 'W7IMAGENAMESLASH')
       emitWujieEvent('openApp', {
         title: '环境配置',
         appgroup: row.group,
-        path: `#/${row.app_name.replace(/_/g, '-')}/${formatIMageName}/${row.version}`,
+        namespace: this.manager.namespace,
+        path: `#/${row.app_name.replace(/_/g, '-')}/${formatIMageName}/${row.version}?resourceNamespace=${encodeURIComponent(this.manager.namespace)}`,
       })
     },
-    checkLanguage(group) {
-      myAxios.post("/api/environment/list", {
+    async checkLanguage(group, target) {
+      const res = await myAxios.post("/api/environment/list", {
         page: 1,
         page_size: 1,
         group
-      }).then(res => {
-        if (res.data.data.total === 0) {
-          panelAxios.delete("/apis/w7panel.w7.com/v1alpha1/namespaces/default/appgroups/" + group.replace(/_/g, '-'))
-        }
       })
+      if (res.data.data.total !== 0) return
+      // Removing the Deployment may already have updated status.runtime.
+      const fresh = await deletionTarget(panelAxios, group, this.manager)
+      if (fresh && target.uid !== fresh.uid) throw new Error('环境应用组已重建，已停止清理')
+      await removeTarget(panelAxios, fresh)
     },
     getData(p, notChangePage) {
       this.clearEnvironmentStatusTimers()
@@ -627,26 +538,18 @@ export default {
         page: this.page,
         page_size: this.paginate
       }).then(res => {
-        let data = res.data?.data?.list ?? [];
+        if (fetchVersion !== this.environmentStatusFetchVersion) return
+        const data = res.data?.data?.list ?? [];
         this.last_page = Math.ceil(res.data.data.total / this.paginate);
         this.tableData = data
 
-        Promise.all([
-          Promise.allSettled(data.map(item => {
-            return panelAxios.get('/apis/apps/v1/namespaces/default/deployments/' + item.app_name.replace(/_/g, '-'))
-          })),
-          Promise.allSettled(data.map(item => {
-            return getPods(item.app_name.replace(/_/g, '-'))
-          }))
-        ]).then(([deploymentRes, podRes]) => {
+        Promise.allSettled(data.map(item => environmentState(this.manager, item))).then(results => {
           if (fetchVersion !== this.environmentStatusFetchVersion) {
             return
           }
           this.tableData = this.tableData.map((item, index) => {
-            const deployment = deploymentRes[index]?.value?.data
-            const pods = podRes[index]?.value?.data?.items || []
-
-            item = this.updateEnvironmentItem(item, deploymentRes[index]?.status === 'fulfilled' ? deployment : null, pods)
+            const { deployment, pods } = results[index].value || {}
+            item = this.updateEnvironmentItem(item, deployment, pods)
             if (item.status === 2) {
               this.pollEnvironmentStatus(item, fetchVersion)
             }

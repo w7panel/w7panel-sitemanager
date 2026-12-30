@@ -1,3 +1,4 @@
+import { resourcePaths } from '../../../appgroup.mjs'
 import panelAxios from "@/utils/panel"
 
 export const emitWujieEvent = (eventName, ...args) => {
@@ -10,8 +11,9 @@ export const emitWujieEvent = (eventName, ...args) => {
     return window.$wujie?.bus?.$emit?.(eventName, ...args)
 }
 
-export const reloadEnvironment = (environmentName) => {
-    return panelAxios.patch("/apis/apps/v1/namespaces/default/deployments/" + environmentName, {
+export const reloadEnvironment = (environmentName, namespace, uid) => {
+    return panelAxios.patch(resourcePaths(namespace).deployments + '/' + encodeURIComponent(environmentName), {
+        metadata: { uid },
         spec: {
             template: {
                 metadata: { labels: { reload: String(Date.now()) } }
@@ -20,25 +22,6 @@ export const reloadEnvironment = (environmentName) => {
     }, {
         headers: { 'Content-Type': 'application/strategic-merge-patch+json' },
     })
-}
-
-export const envLog = (environmentName, imageName, imageList) => {
-    emitWujieEvent('podLog', {
-        name: environmentName,
-        container: imageName,
-        containerList: imageList
-    })
-}
-
-export const terminal = (environmentName, imageName) => {
-    emitWujieEvent('openPage', {
-        title: '终端命令',
-        src: `/dialog/pod-webshell?pod=${imageName}&namespace=default&containerName=${environmentName}&type=bin/sh`
-    })
-}
-
-export const getPods = (environmentName) => {
-    return panelAxios.get("/api/v1/namespaces/default/pods?labelSelector=app=" + environmentName)
 }
 
 const PATH_TOKEN_REGEX = /[^.[\]]+|\[(?:(-?\d+)|'((?:\\.|[^'])*)'|"((?:\\.|[^"])*)")\]/g

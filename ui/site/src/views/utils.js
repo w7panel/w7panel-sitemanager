@@ -1,3 +1,4 @@
+import { deploymentGroup, podSelector, workloadPods } from '../../../appgroup.mjs'
 import panelAxios from "@/utils/panel"
 
 export const emitWujieEvent = (eventName, ...args) => {
@@ -10,35 +11,61 @@ export const emitWujieEvent = (eventName, ...args) => {
     return window.$wujie?.bus?.$emit?.(eventName, ...args)
 }
 
-export const reloadEnvironment = (environmentName) => {
-    return panelAxios.patch("/apis/apps/v1/namespaces/default/deployments/" + environmentName, {
-        spec: {
-            template: {
-                metadata: { labels: { reload: String(Date.now()) } }
-            }
+async function getWorkload(manager, row) {
+    const name = row.app_name.replace(/_/g, '-')
+    const { data } = await panelAxios.get(manager.paths.deployments + '/' + encodeURIComponent(name))
+    const meta = data?.metadata
+    const group = deploymentGroup(data)
+    if (!meta?.uid || meta.deletionTimestamp || meta.namespace !== manager.namespace || meta.name !== name ||
+        !group || group === manager.group || (row.group !== undefined && row.group !== group) ||
+        (row.workloadUid && row.workloadUid !== meta.uid)) {
+        throw new Error('环境工作负载归属已变化，请刷新后重试')
+    }
+    return data
+}
+
+export async function environmentState(manager, row) {
+    const deployment = await getWorkload(manager, row)
+    const { data } = await panelAxios.get(manager.paths.pods, { params: { labelSelector: podSelector(deployment) } })
+    return { deployment, pods: workloadPods(deployment, data.items) }
+}
+
+async function openEnvironment(manager, row, log) {
+    const { deployment, pods } = await environmentState(manager, row)
+    const containers = deployment.spec.template.spec.containers
+    const container = containers.find(c => c.name === deployment.metadata.name) || containers[0]
+    const pod = pods.find(p => p.status?.phase === 'Running' && p.spec.containers.some(c => c.name === container.name))
+    if (!pod) throw new Error('没有可用的环境 Pod')
+    const namespace = manager.namespace
+    if (log) {
+        emitWujieEvent('podLog', {
+            name: pod.metadata.name, container: container.name, namespace, containerList: pod.spec.containers
+        })
+    } else {
+        const params = new URLSearchParams({ pod: pod.metadata.name, namespace, containerName: container.name, type: 'bin/sh' })
+        emitWujieEvent('openPage', { title: '终端命令', src: '/dialog/pod-webshell?' + params })
+    }
+}
+
+export const environmentActions = {
+    terminal(row) {
+        return openEnvironment(this.manager, row, false).catch(error => this.$message.error(error.message))
+    },
+    envLog(row) {
+        return openEnvironment(this.manager, row, true).catch(error => this.$message.error(error.message))
+    },
+    async reloadEnvironment(row) {
+        try {
+            const { metadata } = await getWorkload(this.manager, row)
+            await panelAxios.patch(this.manager.paths.deployments + '/' + encodeURIComponent(metadata.name), {
+                metadata: { uid: metadata.uid },
+                spec: { template: { metadata: { labels: { reload: String(Date.now()) } } } }
+            }, { headers: { 'Content-Type': 'application/strategic-merge-patch+json' } })
+            this.$message.success('重启成功')
+        } catch (error) {
+            this.$message.error(error.message)
         }
-    }, {
-        headers: { 'Content-Type': 'application/strategic-merge-patch+json' },
-    })
-}
-
-export const envLog = (environmentName, imageName, imageList) => {
-    emitWujieEvent('podLog', {
-        name: environmentName,
-        container: imageName,
-        containerList: imageList
-    })
-}
-
-export const terminal = (environmentName, imageName) => {
-    emitWujieEvent('openPage', {
-        title: '终端命令',
-        src: `/dialog/pod-webshell?pod=${imageName}&namespace=default&containerName=${environmentName}&type=bin/sh`
-    })
-}
-
-export const getPods = (environmentName) => {
-    return panelAxios.get("/api/v1/namespaces/default/pods?labelSelector=app=" + environmentName)
+    }
 }
 
 export const isContainerReady = (containerStatus) => {

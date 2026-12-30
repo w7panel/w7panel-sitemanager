@@ -174,7 +174,7 @@ func (l Site) UnInstallSite(site entity.Site, removeSiteRootDir bool) {
 }
 
 func (l Site) buildSiteNginxVhostConf(site entity.Site, siteEnvironment entity.Environment) string {
-	k8sDomain := siteEnvironment.AppName + ".default.svc.cluster.local"
+	k8sDomain := siteEnvironment.AppName + "." + helper.SiteNamespace() + ".svc.cluster.local"
 	domain := strings.ReplaceAll(strings.ReplaceAll(site.Domain, "http://", ""), "https://", "")
 	templateData := map[string]string{
 		"{UPSTREAM_APP_NAME}": helper.GetRandomString(16),

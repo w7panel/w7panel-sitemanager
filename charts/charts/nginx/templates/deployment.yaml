@@ -6,7 +6,8 @@ metadata:
     {{- include "site-manager-nginx.labels" . | nindent 4 }}
   annotations:
     title: 站点管理-nginx
-    w7.cc.app/title: 站点管理-nginx
+    w7panel.com/group-name: {{ include "site-manager-nginx.groupName" . | quote }}
+    w7panel.com/title: 站点管理-nginx
     w7.cc/create-svc: 'false'
 spec:
   {{- if not .Values.autoscaling.enabled }}
@@ -22,13 +23,14 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
+        w7panel.com/group-name: {{ include "site-manager-nginx.groupName" . | quote }}
         {{- include "site-manager-nginx.selectorLabels" . | nindent 8 }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- $defaultAffinity := dict "podAffinity" (dict "requiredDuringSchedulingIgnoredDuringExecution" (list (dict "labelSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "site-manager" "app.kubernetes.io/instance" .Release.Name "w7.cc/identifie" .Release.Name)) "topologyKey" "kubernetes.io/hostname"))) }}
+      {{- $defaultAffinity := dict "podAffinity" (dict "requiredDuringSchedulingIgnoredDuringExecution" (list (dict "labelSelector" (dict "matchLabels" (dict "w7panel.com/group-name" (include "site-manager-nginx.groupName" .) "w7panel.com/identifie" "w7-sitemanager")) "topologyKey" "kubernetes.io/hostname"))) }}
       {{- $affinity := mergeOverwrite (deepCopy $defaultAffinity) (.Values.affinity | default dict) }}
       serviceAccountName: {{ include "site-manager-nginx.serviceAccountName" . }}
       runtimeClassName: sysbox-runc
@@ -83,7 +85,7 @@ spec:
       volumes:
         - name: site-storage
           persistentVolumeClaim:
-            claimName: {{ .Release.Name }}-site-manager
+            claimName: {{ ternary .Release.Name (printf "%s-site-manager" .Release.Name) (contains "site-manager" .Release.Name) | trunc 63 | trimSuffix "-" }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

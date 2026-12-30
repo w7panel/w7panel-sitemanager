@@ -111,9 +111,10 @@
         </div>
         <div v-if="tab === 'base'" style="flex: 1;min-height: 300px;">
           <el-form ref="form" :model="form" label-position="left" label-width="80px">
-                        <el-form-item :rules="[{ required: true, message: '域名不能为空', trigger: 'manual' }]" label="域名" prop="domain">
+            <el-form-item :rules="[{ required: true, message: '域名不能为空', trigger: 'manual' }]" label="域名" prop="domain">
               <div style="width: 100%">
-                <el-alert style="margin-bottom: 10px" title="添加域名后，请在您持有域名的DNS解析后台添加对应的域名解析记录："
+                <p v-if="domainTemplate">新增域名需符合 {{ domainTemplate }}，* 代表一个域名片段。</p>
+                <el-alert v-if="domainTips" style="margin-bottom: 10px" title="添加域名后，请在您持有域名的DNS解析后台添加对应的域名解析记录："
                   :description="domainTips" type="primary" show-icon :closable="false" />
                 <div style="display: flex;align-items: center;margin-bottom: 20px" v-for="(item, index) in form.domain"
                   :key="index">
@@ -208,6 +209,7 @@
       </div>
     </el-dialog>
     <el-dialog v-model="shortcutVisible" :width="400" title="域名管理">
+      <p v-if="domainTemplate">新增域名需符合 {{ domainTemplate }}，* 代表一个域名片段。</p>
       <div>
         <div v-for="(domain, index) in domainList" :key="index"
           style="display: flex;align-items: stretch;margin-bottom: 10px">
@@ -236,8 +238,9 @@
 import { defineAsyncComponent } from 'vue';
 import myAxios from "@/utils/index";
 import panelAxios from "@/utils/panel"
+import { deploymentGroup, environmentMetadata, createEnvironmentCopy, deletionTarget, removeTarget, GROUP, managerIngress, checkDomains, readGroup } from '../../../appgroup.mjs'
 import { ElMessage } from 'element-plus';
-import { reloadEnvironment, envLog, terminal, getPods, fillData, emitWujieEvent, getEnvironmentStatus } from "./utils";
+import { environmentActions, environmentState, fillData, emitWujieEvent, getEnvironmentStatus } from "./utils";
 import TooltipButton from "@/components/TooltipButton";
 
 const defaultLang = window.__WUJIE_RAW_WINDOW__?.localStorage.getItem('activeLangName') || 'php'
@@ -245,6 +248,7 @@ const Editor = defineAsyncComponent(() => import("./editor.vue"));
 
 export default {
   name: "zpk_registry",
+  props: { manager: { type: Object, required: true } },
   components: { Editor, TooltipButton },
   data() {
     return {
@@ -279,12 +283,14 @@ export default {
       formSelectImages: [],
       allImages: [],
       activeEnvironment: null,
+      panelData: [],
+      domainTemplate: this.manager.resource.spec?.network?.domainTemplate || '',
       domainTips: ''
     }
   },
   created() {
     this.getLangList()
-    this.getPanelDomainList()
+    this.getPanelDomainList().catch(error => this.$message.error(error.message))
     this.getDomainTips()
   },
   beforeUnmount() {
@@ -305,21 +311,13 @@ export default {
         return
       }
 
-      Promise.all([
-        Promise.allSettled(environmentNames.map(name => {
-          return panelAxios.get('/apis/apps/v1/namespaces/default/deployments/' + name.replace(/_/g, '-'))
-        })),
-        Promise.allSettled(environmentNames.map(name => {
-          return getPods(name.replace(/_/g, '-'))
-        }))
-      ]).then(([deploymentRes, podRes]) => {
+      Promise.allSettled(environmentNames.map(app_name => environmentState(this.manager, { app_name }))).then(results => {
         if (fetchVersion !== this.siteListFetchVersion) {
           return
         }
 
         const environmentStatus = new Map(environmentNames.map((name, index) => {
-          const deployment = deploymentRes[index]?.status === 'fulfilled' ? deploymentRes[index].value?.data : null
-          const pods = podRes[index]?.status === 'fulfilled' ? podRes[index].value?.data?.items || [] : []
+          const { deployment, pods } = results[index].value || {}
           return [name, deployment ? getEnvironmentStatus(deployment, pods) : 0]
         }))
 
@@ -340,15 +338,18 @@ export default {
       })
     },
     appManage(appgroup) {
-      window.open('/app/appgroup/' + appgroup + '/micro')
+      window.open('/app/appgroup/' + encodeURIComponent(appgroup.replace(/_/g, '-')) + '/micro')
     },
     getDomainTips() {
-      panelAxios.get('/api/v1/namespaces/default/configmaps/domain-parse').then(res => {
+      return panelAxios.get('/api/v1/namespaces/' + encodeURIComponent(this.manager.namespace) + '/configmaps/domain-parse').then(res => {
+        if (!res.data?.data?.type) return
         if (res.data.data.type === 'cname') {
           this.domainTips = `记录类型：cname，记录值：${res.data.data.cname}`
         } else {
           this.domainTips = `记录类型：${res.data.data.type}，记录值：${res.data.data.ips}`
         }
+      }).catch(error => {
+        if (error.response?.status !== 404) this.$message.warning('无法读取域名解析提示')
       })
     },
     validateCommand(rule, value, callback) {
@@ -358,21 +359,7 @@ export default {
         callback()
       }
     },
-    terminal(row) {
-      getPods(row.app_name.replace(/_/g, '-')).then(res => {
-        terminal(row.app_name.replace(/_/g, '-'), res.data.items[0].metadata.name)
-      })
-    },
-    envLog(row) {
-      getPods(row.app_name.replace(/_/g, '-')).then(res => {
-        envLog(res.data.items[0].metadata.name, res.data.items[0].spec.containers[0].name, res.data.items[0].spec.containers)
-      })
-    },
-    reloadEnvironment(row) {
-      reloadEnvironment(row.app_name.replace(/_/g, '-')).then(() => {
-        this.$message.success('重启成功')
-      })
-    },
+    ...environmentActions,
     checkEnvironment(value) {
       if (typeof value === 'string') {
         this.$confirm('为站点创建全新环境，确定创建吗？', '提示', {
@@ -396,7 +383,7 @@ export default {
         return false
       }
       return this.getAppConfig(selectEnv.app_name).then(res => {
-        this.activeEnvironment = selectEnv
+        this.activeEnvironment = { ...selectEnv, workloadUid: res.metadata.uid }
         return res
       }).catch(() => {
         this.activeEnvironment = null
@@ -415,18 +402,13 @@ export default {
         this.getAppConfig(this.activeLang.identifie).then(res => {
           clearInterval(timer)
           this.activeLang.status = 1
-          this.activeLang.group = res.metadata?.annotations?.['w7.cc/group-name']
-          this.activeLang.language = res.spec?.template?.metadata?.annotations?.['w7.cc/image_language']
-          this.activeLang.share = res.spec?.template?.metadata?.annotations?.['w7.cc/image_is_share'] === 'true'
-          this.activeLang.nginxTemplate = res.spec?.template?.metadata?.annotations?.['w7.cc/nginx_vhost_template']
-          this.activeLang.versionTemplate = res.spec?.template?.metadata?.annotations['w7.cc/image_template']
-          this.activeLang.versionList = res.spec?.template?.metadata?.annotations['w7.cc/image_version']?.split(',') ?? []
+          this.setLanguage(this.activeLang, res)
         })
       }, 1000)
     },
     getAppConfig(name) {
       return new Promise((resolve, reject) => {
-        panelAxios.get("/apis/apps/v1/namespaces/default/deployments/" + name.replace(/_/g, '-')).then(res => {
+        panelAxios.get(this.manager.paths.deployments + '/' + name.replace(/_/g, '-')).then(res => {
           resolve(res.data)
         }).catch(err => {
           reject(err)
@@ -445,16 +427,20 @@ export default {
         }))
       })
     },
+    setLanguage(entry, deployment) {
+      const env = environmentMetadata(deployment)
+      entry.group = deploymentGroup(deployment)
+      entry.language = env.image_language
+      entry.share = env.image_is_share === 'true'
+      entry.nginxTemplate = env.nginx_vhost_template
+      entry.versionTemplate = env.image_template
+      entry.versionList = env.image_version?.split(',') || []
+    },
     getLangStatus(list) {
       Promise.allSettled(list.map(item => this.getAppConfig(item.identifie))).then(res => {
         res.forEach((item, index) => {
           list[index].status = item.status === 'fulfilled' ? 1 : 0
-          list[index].share = item.status === 'fulfilled' ? item.value?.spec?.template?.metadata?.annotations?.['w7.cc/image_is_share'] === 'true' : false
-          list[index].nginxTemplate = item.status === 'fulfilled' ? item.value?.spec?.template?.metadata?.annotations?.['w7.cc/nginx_vhost_template'] : ''
-          list[index].versionTemplate = item.status === 'fulfilled' ? item.value?.spec?.template?.metadata?.annotations['w7.cc/image_template'] : ''
-          list[index].versionList = item.status === 'fulfilled' ? item.value?.spec?.template?.metadata?.annotations['w7.cc/image_version']?.split(',') ?? [] : []
-          list[index].language = item.status === 'fulfilled' ? item.value?.spec?.template?.metadata?.annotations?.['w7.cc/image_language'] : ''
-          list[index].group = item.status === 'fulfilled' ? item.value?.metadata?.annotations?.['w7.cc/group-name'] : ''
+          this.setLanguage(list[index], item.value)
         })
         const localActiveLang = list.find(item => item.name === this.activeLangName)
         if(localActiveLang) {
@@ -476,13 +462,18 @@ export default {
       })
     },
     async toFile(site) {
-      const envData = await panelAxios.get('/apis/apps/v1/namespaces/default/deployments/' + site.environment_app_name.replace(/_/g, '-'))
+      const envData = await panelAxios.get(this.manager.paths.deployments + '/' + site.environment_app_name.replace(/_/g, '-'))
       if (envData?.data?.spec?.replicas <= 0) {
         this.$message.warning('环境未启动，请检查站点启动命令')
         return
       }
+      const group = deploymentGroup(envData.data)
+      if (!group || group === this.manager.group) return this.$message.error('无法确认环境所属应用组')
       emitWujieEvent("openFile", {
         kind: 'deployments',
+        appgroup: group,
+        namespace: this.manager.namespace,
+        resourceNamespace: this.manager.namespace,
         appname: site.environment_app_name?.replace(/_/g, '-'),
         path: '/www/wwwroot/' + site.root_dir
       });
@@ -496,21 +487,26 @@ export default {
     shortcut(data) {
       const name = this.panelDomainList.find(item => item.domain === data.domain[0].domain)?.name
       emitWujieEvent("domainCert", {
+        namespace: this.manager.namespace,
         domainName: name
       });
     },
-    onDomainSave() {
+    async onDomainSave() {
       const domainData = this.tableData.find(item => item.id === this.editId)
-      if (domainData) {
-        myAxios.post('/api/site/update', {
+      if (!domainData) return
+      const domains = [domainData.domain[0], ...this.domainList.filter(Boolean).map(domain => ({ domain, isSSL: domainData.domain[0].isSSL }))]
+      try {
+        await this.validateDomains(domains, domainData.domain)
+        await myAxios.post('/api/site/update', {
           ...domainData,
-          domain: [domainData.domain[0], ...this.domainList.filter(item => !!item)].join()
-        }).then(() => {
-          this.$message.success('操作成功');
-          this.updateDomainChild(domainData.domain[0], this.domainList.filter(item => !!item))
-          this.getData(1, true);
-          this.shortcutVisible = false
+          domain: domains.map(item => (item.isSSL ? 'https://' : 'http://') + item.domain)
         })
+        await this.updateDomain(domainData.domain[0], domains)
+        this.$message.success('操作成功')
+        this.getData(1, true)
+        this.shortcutVisible = false
+      } catch (error) {
+        this.$message.error(error.response?.data?.message || error.message)
       }
     },
     createName(len) {
@@ -538,18 +534,33 @@ export default {
         }
       });
     },
-    getPanelDomainList() {
-      panelAxios.get('/apis/networking.k8s.io/v1/namespaces/default/ingresses?labelSelector=group=' + (window.$wujie?.props?.group || window.$wujie?.props?.releaseName), { loading: true }).then(res => {
-        let data = res?.data?.items || [];
-        this.panelData = data
-        this.getListData(data);
-      });
+    async getPanelDomainList() {
+      const list = async labelSelector => {
+        const { data } = await panelAxios.get(this.manager.paths.ingresses, { params: { labelSelector } })
+        if (!Array.isArray(data?.items)) throw new Error('读取站点域名失败')
+        return data.items
+      }
+      const key = this.manager.group
+      const queries = [list(`${GROUP}=${key}`), list(`!${GROUP},w7.cc/group-name=${key}`)]
+      if (this.manager.owner === 'default') queries.push(list(`!${GROUP},!w7.cc/group-name,group=${key}`))
+      const all = (await Promise.all(queries)).flat()
+      this.panelData = all.filter(route => managerIngress(this.manager, route))
+      this.getListData(this.panelData)
+    },
+    async validateDomains(domains, existing = []) {
+      const group = await readGroup(panelAxios, this.manager.group)
+      if (group.resource.metadata.uid !== this.manager.resource.metadata.uid || group.owner !== this.manager.owner) {
+        throw new Error('站点管理应用组已变化，请刷新后重试')
+      }
+      this.domainTemplate = group.resource.spec?.network?.domainTemplate || ''
+      checkDomains(group.resource, domains.map(item => item.domain), existing.map(item => item.domain))
+      await this.getPanelDomainList()
     },
     addDomain(domains) {
       const [mainDomain, ...childDomains] = domains
       let backend = {
         service: {
-          name: (window.$wujie?.props?.group || window.$wujie?.props?.releaseName) + '-site-manager-nginx',
+          name: this.manager.nginx,
           port: { number: 80 }
         }
       }
@@ -559,15 +570,18 @@ export default {
         kind: 'Ingress',
         metadata: {
           name: 'ing-' + this.createName(),
-          namespace: 'default',
+          namespace: this.manager.namespace,
+          ownerReferences: [{ apiVersion: 'w7panel.com/v1alpha1', kind: 'AppGroup',
+            name: this.manager.group, uid: this.manager.resource.metadata.uid }],
           annotations: {
             'kubernetes.io/ingress.class': 'higress',
             'higress.io/resource-definer': 'higress',
           },
           labels: {
             'higress.io/resource-definer': 'higress',
-            app: (window.$wujie?.props?.group || window.$wujie?.props?.releaseName) + '-site-manager-nginx',
-            group: window.$wujie?.props?.group || window.$wujie?.props?.releaseName,
+            app: this.manager.nginx,
+            group: this.manager.group,
+            [GROUP]: this.manager.group,
           },
         },
         spec: {
@@ -587,6 +601,10 @@ export default {
           ],
         },
       }
+      if (this.manager.namespace !== this.manager.owner) {
+        data.metadata.annotations['meta.helm.sh/release-name'] = this.manager.release
+        data.metadata.annotations['meta.helm.sh/release-namespace'] = this.manager.owner
+      }
       if (childDomains?.length) {
         data.metadata.annotations['w7.cc/child-hosts'] = JSON.stringify(childDomains.map(childDomain => {
           return {
@@ -599,18 +617,16 @@ export default {
       }
       data = this.makeSSLInfo(data, mainDomain.isSSL)
 
-      return panelAxios.post("/apis/networking.k8s.io/v1/namespaces/default/ingresses", data).then(() => {
-        this.getPanelDomainList()
-      })
+      return panelAxios.post(this.manager.paths.ingresses, data).then(() => this.getPanelDomainList())
     },
     deleteDomain(domain) {
-      const name = this.panelDomainList.find(item => item.domain === domain)?.name
-      if (!name) {
-        return
-      }
-      return panelAxios.delete("/apis/networking.k8s.io/v1/namespaces/default/ingresses/" + name).then(() => {
-        this.getPanelDomainList()
-      })
+      const route = this.panelData.find(item => item.spec.rules[0].host === domain)
+      if (!route) return
+      const { name, uid, resourceVersion } = route.metadata
+      if (!uid || !resourceVersion) throw new Error('域名入口标识缺失，请刷新重试')
+      return panelAxios.delete(this.manager.paths.ingresses + '/' + encodeURIComponent(name), {
+        data: { preconditions: { uid, resourceVersion } }
+      }).then(() => this.getPanelDomainList())
     },
     getNamespace() {
       return myAxios.post("/api/environment/list", {
@@ -701,15 +717,18 @@ export default {
       this.getNamespace()
     },
     makeSSLInfo(data, isSSL) {
+      data.metadata.annotations ||= {}
+      delete data.metadata.annotations['w7.cc/ssl-redirect']
+      delete data.metadata.annotations['w7panel.com/ssl-redirect']
       if (!isSSL) {
         delete data.metadata.annotations['higress.io/ssl-redirect']
-        delete data.metadata.annotations['w7.cc/ssl-redirect']
+        delete data.metadata.annotations['addon.w7panel.com/ssl-redirect']
         delete data.metadata.annotations['cert-manager.io/cluster-issuer']
         delete data.metadata.annotations['cert-manager.io/renew-before']
         delete data.spec.tls
       } else {
         data.metadata.annotations['higress.io/ssl-redirect'] = 'false';
-        data.metadata.annotations['w7.cc/ssl-redirect'] = 'false';
+        data.metadata.annotations['addon.w7panel.com/ssl-redirect'] = 'false';
         data.metadata.annotations['cert-manager.io/cluster-issuer'] = 'w7-letsencrypt-prod';
         data.metadata.annotations['cert-manager.io/renew-before'] = '30m';
         data.spec.tls = [{
@@ -722,9 +741,9 @@ export default {
     updateDomain(oldDomain, newDomain) {
       let postData = this.panelData.find(item => item?.spec?.rules?.[0]?.host === oldDomain.domain)
       if (!postData) {
-        this.addDomain(newDomain)
-        return
+        return this.addDomain(newDomain)
       }
+      postData = JSON.parse(JSON.stringify(postData))
       const [mainDomain, ...childDomains] = newDomain
       postData.spec.rules[0].host = mainDomain.domain
       postData = this.makeSSLInfo(postData, mainDomain.isSSL)
@@ -736,28 +755,7 @@ export default {
           sslRedirect: false
         }
       }))
-      panelAxios.put("/apis/networking.k8s.io/v1/namespaces/default/ingresses/" + postData.metadata.name, postData).then(() => {
-        this.getPanelDomainList();
-      })
-    },
-    updateDomainChild(domain, child) {
-      const postData = this.panelData.find(item => item?.spec?.rules?.[0]?.host === domain)
-      const isSSL = this.tableData.find(item => item.domain === domain)?.isSSL
-      if (!postData) {
-        this.addDomain(domain, isSSL, child)
-        return
-      }
-      postData.metadata.annotations['w7.cc/child-hosts'] = JSON.stringify(child.map(childDomain => {
-        return {
-          name: this.createName(),
-          host: childDomain,
-          autoSsl: isSSL,
-          sslRedirect: false
-        }
-      }))
-      panelAxios.put("/apis/networking.k8s.io/v1/namespaces/default/ingresses/" + postData.metadata.name, postData).then(() => {
-        this.getPanelDomainList();
-      })
+      return panelAxios.put(this.manager.paths.ingresses + '/' + postData.metadata.name, postData).then(() => this.getPanelDomainList())
     },
     removeDomain(index) {
       this.form.domain.splice(index, 1)
@@ -787,7 +785,7 @@ export default {
       ]
     },
     applyPersistentRootfsAnnotation(data, sourceAnnotations, siteManagerData) {
-      const restoreDisabled = String(sourceAnnotations?.['w7.cc/system-reboot-restore'] || '').toLowerCase() === 'false'
+      const restoreDisabled = String(sourceAnnotations?.['app.w7panel.com/system-reboot-restore'] ?? sourceAnnotations?.['w7.cc/system-reboot-restore'] ?? '').toLowerCase() === 'false'
       const podSpec = data?.spec?.template?.spec
       if (podSpec && restoreDisabled) {
         podSpec.runtimeClassName = 'sysbox-runc'
@@ -804,91 +802,34 @@ export default {
         persistentSpecialMounts: true
       }])
     },
-    copy(app_name, version) {
-      let name
-      return new Promise((resolve) => {
-        this.getAppConfig(app_name).then(async res => {
+    async copy(app_name, version) {
+      let data = await this.getAppConfig(app_name)
+      if (!data) throw new Error('未找到环境模板')
+      const sourceAnnotations = data?.spec?.template?.metadata?.annotations || {}
+      const autoFillRules = this.getAutoFillRules(data)
+      let siteManagerData
+      if (autoFillRules) {
+        siteManagerData = await this.getAppConfig(this.manager.manager)
+        data = fillData(data, autoFillRules, siteManagerData)
+      }
+      const name = this.getVersionIdentifie(app_name, version).replace(/_/g, '-') + '-' + this.createName(4);
 
-          if (!res) { return }
-          let data = res;
-          const sourceAnnotations = data?.spec?.template?.metadata?.annotations || {}
-          const autoFillRules = this.getAutoFillRules(data)
-          let siteManagerData
-          if (autoFillRules) {
-            siteManagerData = await this.getAppConfig((window.$wujie?.props?.group || window.$wujie?.props?.releaseName) + '-site-manager')
-            data = fillData(data, autoFillRules, siteManagerData)
-          }
-          name = this.getVersionIdentifie(app_name, version).replace(/_/g, '-') + '-' + this.createName(4);
+      data.metadata.name = name;
+      data.metadata.annotations ||= {}
+      data.metadata.annotations.title = name
 
-          data.metadata.name = name;
-          data.metadata.labels.app = name;
-          data.metadata.annotations['w7.cc/create-svc'] = 'true';
-          data.metadata.annotations.title = name;
+      data.metadata.annotations['w7.cc/image_used'] = 'true'
 
-          data.metadata.annotations['w7.cc/image_used'] = 'true'
+      if (this.activeLang.share === false) {
+        data = this.attachCommandToEnvironment(data)
+      }
 
+      data?.spec?.template?.spec?.containers?.[0]?.name && (data.spec.template.spec.containers[0].name = name)
+      this.applyPersistentRootfsAnnotation(data, sourceAnnotations, siteManagerData)
 
+      data?.spec?.template?.spec?.containers?.[0]?.image && (data.spec.template.spec.containers[0].image = this.activeLang.versionTemplate.replace('{version}', version))
 
-          data?.spec?.selector?.matchLabels && (data.spec.selector.matchLabels.app = name);
-          data?.spec?.template?.metadata?.labels && (data.spec.template.metadata.labels.app = name);
-
-          if (this.activeLang.share === false) {
-            data = this.attachCommandToEnvironment(data)
-          }
-
-          data?.spec?.template?.spec?.containers?.[0]?.name && (data.spec.template.spec.containers[0].name = name)
-          this.applyPersistentRootfsAnnotation(data, sourceAnnotations, siteManagerData)
-
-          data?.spec?.template?.spec?.containers?.[0]?.image && (data.spec.template.spec.containers[0].image = this.activeLang.versionTemplate.replace('{version}', version))
-
-          data.spec.template.spec.containers[0].env = data.spec.template.spec.containers[0].env.map(item => {
-            if (item.name === 'METADATA_NAME') {
-              return {
-                name: 'METADATA_NAME',
-                value: name
-              }
-            }
-            return item
-          })
-
-          data?.spec?.template?.spec && (data.spec.template.spec.affinity = {
-            "podAffinity": {
-              "requiredDuringSchedulingIgnoredDuringExecution": [
-                {
-                  "labelSelector": {
-                    "matchExpressions": [
-                      {
-                        "key": "w7.cc/identifie",
-                        "operator": "In",
-                        "values": [
-                          "w7-sitemanager"
-                        ]
-                      }
-                    ]
-                  },
-                  "topologyKey": "kubernetes.io/hostname"
-                }
-              ]
-            }
-          })
-
-          delete data.metadata.resourceVersion;
-          delete data.metadata.generation;
-          delete data.metadata.creationTimestamp;
-          delete data.metadata.uid;
-          delete data.status;
-          return data
-        }).then(data => {
-          if (!data) { return }
-          panelAxios.post("/apis/apps/v1/namespaces/default/deployments", data).then(() => {
-            resolve(name)
-          }).catch(() => {
-            resolve(false)
-          })
-        }).catch(() => {
-          resolve(false)
-        })
-      })
+      return createEnvironmentCopy(panelAxios, this.manager, data, this.activeLang.group)
     },
     createEnvironment(data) {
       return myAxios.post('/api/environment/create', data)
@@ -910,6 +851,7 @@ export default {
       })
     },
     attachCommandToEnvironment(config) {
+      config.spec.template.metadata.annotations ||= {}
       if (this.form.debug) {
         config.spec.template.spec.containers[0].command = ['sh', '-c', 'tail -f /dev/null']
         config.spec.template.metadata.annotations['w7.cc/debug_mode'] = 'true'
@@ -946,7 +888,8 @@ export default {
         try {
           let selectImage = this.images.find(item => item.id === this.form.environment_id)
 
-          let preDomainList = []
+          const preDomainList = this.editId ? this.tableData.find(item => item.id === this.editId).domain : []
+          await this.validateDomains(this.form.domain, preDomainList)
           if (this.editId) {
             if (this.isNewEnv) {
               const name = await this.jobCopyEnv(this.activeLang.name + '-' + this.form.environment_id, this.activeLang.identifie, this.form.environment_id)
@@ -957,7 +900,6 @@ export default {
               this.form.environment_id = selectImage.id
             }
             let imageInfo = await this.getAppConfig(selectImage.app_name)
-            preDomainList = [...this.tableData.find(item => item.id === this.editId).domain]
             const oldDomain = preDomainList[0]
             if (this.form.old_environment_id !== this.form.environment_id && this.activeLang.share === false) {
               const oldImage = this.allImages.find(item => item.id === this.form.old_environment_id)
@@ -974,13 +916,13 @@ export default {
               }
             } else if (this.activeLang.share === false) {
               imageInfo = this.attachCommandToEnvironment(imageInfo)
-              await panelAxios.put("/apis/apps/v1/namespaces/default/deployments/" + selectImage.app_name.replace(/_/g, '-'), imageInfo)
+              await panelAxios.put(this.manager.paths.deployments + '/' + selectImage.app_name.replace(/_/g, '-'), imageInfo)
             }
             await myAxios.post('/api/site/update', { id: this.editId, ...this.form, domain: this.form.domain.map(item => (item.isSSL ? 'https://' : 'http://') + item.domain) })
+            await this.updateDomain(oldDomain, this.form.domain)
             this.$message.success('操作成功');
             this.getData(1, true);
             this.visible = false
-            this.updateDomain(oldDomain, this.form.domain)
             this.reload()
             return
           }
@@ -1004,15 +946,15 @@ export default {
               this.form.environment_id = selectImage.id
             } else {
               imageInfo = this.attachCommandToEnvironment(imageInfo)
-              await panelAxios.put("/apis/apps/v1/namespaces/default/deployments/" + selectImage.app_name.replace(/_/g, '-'), imageInfo)
+              await panelAxios.put(this.manager.paths.deployments + '/' + selectImage.app_name.replace(/_/g, '-'), imageInfo)
             }
           }
 
 
 
           await myAxios.post('/api/site/create', { ...this.form, domain: this.form.domain.map(item => (item.isSSL ? 'https://' : 'http://') + item.domain) })
+          await this.addDomain(this.form.domain)
           this.$message.success('操作成功');
-          this.addDomain(this.form.domain, this.form.isSSL)
           this.getData(1, false);
           this.visible = false
           this.reload()
@@ -1024,7 +966,7 @@ export default {
       })
     },
     reload() {
-      panelAxios.patch("/apis/apps/v1/namespaces/default/deployments/" + (window.$wujie?.props?.group || window.$wujie?.props?.releaseName) + '-site-manager-nginx', {
+      return panelAxios.patch(this.manager.paths.deployments + '/' + this.manager.nginx, {
         spec: {
           template: {
             metadata: { labels: { reload: String(Date.now()) } }
@@ -1035,7 +977,7 @@ export default {
       })
     },
     patchImageConfig(image, data) {
-      panelAxios.patch("/apis/apps/v1/namespaces/default/deployments/" + image.replace(/_/g, '-'), data, {
+      return panelAxios.patch(this.manager.paths.deployments + '/' + image.replace(/_/g, '-'), data, {
         headers: { 'Content-Type': 'application/strategic-merge-patch+json' },
       })
     },
@@ -1086,49 +1028,42 @@ export default {
       return myAxios.post('/api/site/info', { id })
     },
     async del(row) {
-
-      const detail = await this.getSiteDetail(row.id)
-      const environment = detail.data?.data?.site_environment
-
-      if (this.deleteSiteConfig && this.activeLang.share === false) {
-        const imageData = await this.getAppConfig(environment.app_name)
-        imageData.spec.template.spec.containers[0].command = ['sh', '-c', 'tail -f /dev/null']
-        imageData.spec.template.metadata.annotations['w7.cc/debug_mode'] = 'true'
-        imageData.spec.template.metadata.annotations['w7.cc/debug_mode_command_backup'] = ''
-        await this.patchImageConfig(environment.app_name, imageData)
-      }
-
-      myAxios.post("/api/site/delete", { id: row.id, remove_root_dir: this.deleteSiteConfig }).then(res => {
-        if (!res) {
-          return
+      let removed = false
+      try {
+        const detail = await this.getSiteDetail(row.id)
+        const environment = detail.data?.data?.site_environment
+        const site = detail.data?.data?.site
+        if (!environment || !site || site.id !== row.id || site.environment_id !== row.environment_id ||
+            site.ext?.k8s_app_name !== row.ext?.k8s_app_name ||
+            site.domain.split(',')[0].replace(/^https?:\/\//, '') !== row.domain[0].domain) {
+          throw new Error('站点关联信息已变化，请刷新后重试')
         }
-        if(row.ext?.k8s_app_name){
-          this.deleteApp(row.ext?.k8s_app_name)
+        const name = site.ext?.k8s_app_name?.replace(/_/g, '-')
+        const target = await deletionTarget(panelAxios, name, this.manager)
+        await this.getPanelDomainList()
+        if (this.deleteSiteConfig && this.activeLang.share === false) {
+          const imageData = await this.getAppConfig(environment.app_name)
+          imageData.spec.template.spec.containers[0].command = ['sh', '-c', 'tail -f /dev/null']
+          imageData.spec.template.metadata.annotations['w7.cc/debug_mode'] = 'true'
+          imageData.spec.template.metadata.annotations['w7.cc/debug_mode_command_backup'] = ''
+          await this.patchImageConfig(environment.app_name, imageData)
         }
-        this.patchImageConfig(environment.app_name, {
-          spec: {
-            template: {
-              metadata: {
-                annotations: {
-                  'w7.cc/image_used': 'false'
-                }
-              }
-            }
-          }
+        await myAxios.post('/api/site/delete', { id: row.id, remove_root_dir: this.deleteSiteConfig })
+        removed = true
+        await this.patchImageConfig(environment.app_name, {
+          spec: { template: { metadata: { annotations: { 'w7.cc/image_used': 'false' } } } }
         })
-        this.getData(1, true);
-        ElMessage({
-          message: '删除成功',
-          type: 'success',
-        })
-        this.deleteDomain(row.domain[0].domain)
-        this.reload()
-      }).finally(() => {
+        await this.deleteDomain(row.domain[0].domain)
+        await this.reload()
+        await removeTarget(panelAxios, target)
+        ElMessage({ message: '删除成功', type: 'success' })
+      } catch (error) {
+        const detail = error.response?.data?.message || error.message
+        this.$message.error(removed ? '站点记录已删除，请核对关联资源。' + detail : detail)
+      } finally {
+        if (removed) this.getData(1, true)
         this.deleteSiteConfig = false
-      })
-    },
-    async deleteApp(name){
-      return panelAxios.delete("/apis/w7panel.w7.com/v1alpha1/namespaces/default/appgroups/" + name.replace(/_/g, '-'))
+      }
     }
   }
 }
