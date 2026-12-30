@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { siteMenuPatch, SITE_FILES_MENU_DO } from './site-menu.mjs'
 test('menu migration preserves role/access metadata and unrelated pages, and is idempotent', () => {
-  const resource = { metadata: { resourceVersion: '10', labels: { 'w7.cc/identifie': 'w7-traditiontool' } }, spec: { bindings: [{ name: 'normal', status: 1, support: 'thirdparty_cd', menu: [{ title: '站点配置', do: '#/version', icon: 'site', is_default: 1 }, { title: '网关配置', do: '#/nginx' }, { title: '终端', do: 'terminal' }, { title: 'PHP 环境', do: '#/environment' }] }] } }
+  const resource = { metadata: { resourceVersion: '10', labels: { 'w7panel.com/identifie': 'w7-traditiontool' } }, spec: { bindings: [{ name: 'normal', status: 1, support: 'thirdparty_cd', menu: [{ title: '站点配置', do: '#/version', icon: 'site', is_default: 1 }, { title: '网关配置', do: '#/nginx' }, { title: '终端', do: 'terminal' }, { title: 'PHP 环境', do: '#/environment' }] }] } }
   const patch = siteMenuPatch(resource), binding = patch[1].value[0]
   assert.equal(patch[0].value, '10'); assert.equal(binding.support, 'thirdparty_cd'); assert.equal(binding.menu[0].is_default, 1)
   assert.deepEqual(binding.menu.map(item => item.do), ['#/site/basic', '#/environment'])
@@ -26,7 +26,7 @@ test('unrelated MicroApps cannot be migrated by mistake', () => assert.throws(()
 
 test('children of the removed file shortcut remain reachable under site configuration', () => {
   for (const oldSiteRoute of ['#/', '#/version']) {
-    const resource = { metadata: { resourceVersion: '12', labels: { 'w7.cc/identifie': 'w7-phptool' } }, spec: { bindings: [{ name: 'normal', menu: [
+    const resource = { metadata: { resourceVersion: '12', labels: { 'w7panel.com/identifie': 'w7-phptool' } }, spec: { bindings: [{ name: 'normal', menu: [
       { title: '站点工具', do: '#/tools' },
       { title: '站点配置', do: oldSiteRoute, parent: '#/tools', is_default: 1 },
       { title: '文件管理', do: '#/files', parent: oldSiteRoute, permission: 'site/files' },

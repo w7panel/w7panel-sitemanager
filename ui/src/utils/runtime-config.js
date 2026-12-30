@@ -28,7 +28,82 @@ export function resolveStartup(draft) {
   return { command: [...draft.shellCommand], args: [draft.text] }
 }
 
-export const RUNTIME_CONFIG = 'w7.cc/tradition-runtime-config'
+export const RUNTIME_CONFIG = 'addon.w7panel.com/tradition-runtime-config'
+const previousRuntimeKeys = ['w7panel.com/tradition-runtime-config', 'w7.cc/tradition-runtime-config']
+
+export function runtimeAnnotations(deployment, selection) {
+  const annotations = { ...deployment.metadata.annotations, [RUNTIME_CONFIG]: JSON.stringify(selection) }
+  for (const key of previousRuntimeKeys) delete annotations[key]
+  return annotations
+}
+
+// 过渡期内旧版工具仍按 w7.cc/group-name 查询资源。
+export const groupLabels = group => ({ 'w7panel.com/group-name': group, 'w7.cc/group-name': group })
+
+function imageVersions(params) {
+  const options = Array.isArray(params) && params.find(item => item?.name === 'IMAGE_VERSION')?.options
+  if (Array.isArray(options)) return options.filter(option => typeof option === 'string').join(',')
+}
+
+export function imageMetadata(deployment, appGroup, fallbackDeployment) {
+  const annotations = {
+    ...fallbackDeployment?.metadata?.annotations,
+    ...fallbackDeployment?.spec?.template?.metadata?.annotations,
+    ...deployment?.metadata?.annotations,
+    ...deployment?.spec?.template?.metadata?.annotations
+  }
+  const group = appGroup?.metadata?.annotations
+  const read = name => annotations[`w7panel.com/${name}`] ?? group?.[`w7panel.com/${name}`]
+    ?? annotations[`w7.cc/${name}`] ?? group?.[`w7.cc/${name}`]
+  let params
+  try { params = JSON.parse(annotations['addon.w7panel.com/start-params'] ?? annotations['w7.cc/start-params'] ?? '[]') }
+  catch { /* Older workloads may lack a usable parameter schema. */ }
+  return { template: read('image_template'), versions: imageVersions(params) ?? read('image_version'), language: read('image_language') }
+}
+
+// ZPK renders platform.tradition into the installed Chart and IMAGE_VERSION
+// select options. The AppGroup CRD does not expose the original Manifest.
+export async function loadImageMetadata(api, context, containerName, { environment = false } = {}) {
+  const { application, appGroup, group, ownerNamespace, release } = context
+  const image = imageMetadata(application, appGroup)
+  const repoUrl = appGroup.spec?.install?.zpkUrl
+  const labels = appGroup.metadata.labels || {}
+  if (!repoUrl && labels['w7panel.com/addon-type'] !== 'tradition') return image
+
+  // Missing optional metadata must not prevent command/port edits on an offline site.
+  const optional = async (url, params) => {
+    try {
+      const { data } = await api.get('/panel-api/v1/' + url, { params, timeout: 8000 })
+      return data?.code === 200 ? data.data : data
+    } catch { return null }
+  }
+  const [record, modules] = await Promise.all([
+    image.template == null || (environment && image.language == null)
+      ? optional('helm/releases/' + encodeURIComponent(release), { namespace: ownerNamespace }) : null,
+    !environment && image.versions == null && repoUrl
+      ? optional('zpk/config', { repoUrl, groupName: group, namespace: ownerNamespace }) : null
+  ])
+  if (record?.name === release && record.namespace === ownerNamespace) {
+    const values = record.chart?.values
+    const containers = values?.containers
+    const target = Array.isArray(containers) && containers.find(item => !item.isInitContainer && item.name === containerName)
+    const { repository, tag } = target?.image || {}
+    if (repository && typeof tag === 'string' && /{{\s*\.Values\.IMAGE_VERSION\s*}}/.test(tag)) {
+      const template = repository + ':' + tag.replace(/{{\s*\.Values\.IMAGE_VERSION\s*}}/g, '{version}')
+      if (!template.includes('{{')) image.template ??= template
+    }
+    image.language ??= values?.tradition?.site?.language
+  }
+  // Config returns the root module first and can describe a newer artifact.
+  const root = Array.isArray(modules) && modules[0]
+  const identifie = appGroup.spec?.identifie || labels['w7panel.com/identifie']
+  const version = appGroup.status?.install?.version
+  const normalize = value => String(value || '').toLowerCase().replaceAll('_', '-')
+  if (root && identifie && normalize(root.identifie) === normalize(identifie) && (!version || root.version === version)) {
+    image.versions ??= imageVersions(root.startParams)
+  }
+  return image
+}
 
 function commandArguments(value, label) {
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
@@ -39,7 +114,9 @@ function commandArguments(value, label) {
 
 export function readSelection(deployment, supportedFields = ['command', 'args', 'ports', 'livenessProbe', 'readinessProbe', 'startupProbe']) {
   let selection
-  try { selection = JSON.parse(deployment.metadata?.annotations?.[RUNTIME_CONFIG] || '{}') } catch {
+  const annotations = deployment.metadata?.annotations || {}
+  const raw = [RUNTIME_CONFIG, ...previousRuntimeKeys].map(key => annotations[key]).find(value => value != null)
+  try { selection = raw ? JSON.parse(raw) : {} } catch {
     throw new Error('已有运行配置标记不是有效 JSON，请先修复后再保存')
   }
   if (!selection || Array.isArray(selection) || typeof selection !== 'object'
@@ -187,18 +264,19 @@ export function deploymentPatch(deployment, plan, podAnnotations) {
   const containers = deployment.spec.template.spec.containers.map(container => container.name === plan.next.name ? plan.next : container)
   return [
     { op: 'test', path: '/metadata/resourceVersion', value: deployment.metadata.resourceVersion },
-    { op: 'add', path: '/metadata/annotations', value: { ...deployment.metadata.annotations, [RUNTIME_CONFIG]: JSON.stringify(plan.selection) } },
+    { op: 'add', path: '/metadata/annotations', value: runtimeAnnotations(deployment, plan.selection) },
     { op: 'add', path: '/spec/template/spec/containers', value: containers },
     ...(podAnnotations ? [{ op: 'add', path: '/spec/template/metadata/annotations', value: podAnnotations }] : [])
   ]
 }
 
-export function serviceBody(deployment, service, plan, releaseName) {
-  const namespace = deployment.metadata.namespace || 'default'
+export function serviceBody(deployment, service, plan, group, releaseName, ownerNamespace) {
+  const namespace = deployment.metadata.namespace
+  if (!namespace) throw new Error('未获取到工作负载命名空间')
   const selector = deployment.spec.selector?.matchLabels
   if (!selector || !Object.keys(selector).length || deployment.spec.selector?.matchExpressions?.length) throw new Error('无法从工作负载获取可用的 Service 选择器')
   const annotations = deployment.metadata.annotations || {}
-  const release = annotations['meta.helm.sh/release-name'] || releaseName
+  const release = releaseName || annotations['meta.helm.sh/release-name']
   if (!release) throw new Error('无法确定 Helm Release 名称')
   const owner = { apiVersion: 'apps/v1', kind: 'Deployment', name: deployment.metadata.name, uid: deployment.metadata.uid }
   if (!owner.uid) throw new Error('工作负载缺少 UID')
@@ -207,8 +285,8 @@ export function serviceBody(deployment, service, plan, releaseName) {
     metadata: {
       ...service?.metadata,
       name: deployment.metadata.name, namespace,
-      labels: { ...service?.metadata?.labels, 'app.kubernetes.io/managed-by': 'Helm', 'w7.cc/group-name': releaseName },
-      annotations: { ...service?.metadata?.annotations, 'meta.helm.sh/release-name': release, 'meta.helm.sh/release-namespace': namespace },
+      labels: { ...service?.metadata?.labels, 'app.kubernetes.io/managed-by': 'Helm', ...groupLabels(group) },
+      annotations: { ...service?.metadata?.annotations, 'meta.helm.sh/release-name': release, 'meta.helm.sh/release-namespace': ownerNamespace || annotations['meta.helm.sh/release-namespace'] || namespace },
       ownerReferences: [...(service?.metadata?.ownerReferences || []).filter(item => item.uid !== owner.uid), owner]
     },
     spec: { ...(service?.spec || { type: 'ClusterIP', selector }), ports: plan.servicePorts }

@@ -14,13 +14,19 @@ function harness(getSitePanelUrl) {
   const exports = {}, messages = []
   vm.runInNewContext(code, { exports, URL, URLSearchParams, window: { $wujie: { props: { getSitePanelUrl } } } }, { filename })
   const component = exports.default
-  const ctx = { ...component.data(), view: 'files', $refs: {}, $message: { error: message => messages.push(message) } }
+  const context = { appGroup: { metadata: { uid: 'team-group' } }, workloadName: 'custom-web',
+    namespace: 'default', application: { metadata: { uid: 'web-uid' } } }
+  const ctx = { ...component.data(), context, view: 'files', $refs: {}, $message: { error: message => messages.push(message) } }
   for (const [name, method] of Object.entries(component.methods)) ctx[name] = method.bind(ctx)
   return { ctx, messages }
 }
 
 test('all three embedded tabs request the native host page without navigating the outer page', () => {
-  const views = [], { ctx } = harness(view => { views.push(view); return `https://panel.test/embed/${view}#paneltoken=frame-token` })
+  const views = [], { ctx } = harness((view, target) => {
+    assert.deepEqual({ ...target }, { groupUid: 'team-group', resourceNamespace: 'default', workload: 'custom-web', workloadUid: 'web-uid' })
+    views.push(view)
+    return `https://panel.test/embed/${view}#paneltoken=frame-token`
+  })
   for (const view of ['files', 'terminal', 'logs']) {
     ctx.view = view
     ctx.load()

@@ -1,20 +1,15 @@
+import { defaultHostname, loadSiteApplication, readSiteService, readSiteTool, releaseFor, resourcePaths, siteResourceMatches } from './site-application'
 import panelAxios from './panel'
 import { gatewayConfig, GATEWAY_CONFIG, GATEWAY_CONTAINERS } from './gateway-config'
 
 export function siteIdentity(props = window.$wujie?.props || {}) {
-  return { group: props.group || props.appgroup || '', toolName: props.app_name || props.microappName || '', microAppName: props.microappName || '', namespace: props.namespace || 'default' }
+  return { group: props.appgroup || props.groupName || props.group || '', toolName: props.app_name || props.microappName || '', microAppName: props.microappName || '', toolNamespace: props.namespace }
 }
 
-export function defaultHostname(appGroup) {
-  const address = appGroup?.metadata?.annotations?.['w7.cc/default-domain']
-  if (!address) throw new Error('应用尚未配置默认域名')
-  const url = new URL(address)
-  if (!['http:', 'https:'].includes(url.protocol)) throw new Error('应用默认域名格式不正确')
-  return url.hostname
-}
+export { defaultHostname }
 
 export function resolveSiteDirectory(application, appGroup) {
-  const release = appGroup.metadata.name
+  const release = releaseFor(appGroup, application)
   const spec = application?.spec?.template?.spec || {}
   const candidates = []
   for (const container of spec.containers || []) {
@@ -34,19 +29,17 @@ export function resolveSiteDirectory(application, appGroup) {
 
 export async function loadSiteContext() {
   const identity = siteIdentity()
-  if (!identity.group) throw new Error('未获取到当前应用')
-  const ns = encodeURIComponent(identity.namespace)
-  const appGroup = (await panelAxios.get(`/apis/w7panel.w7.com/v1alpha1/namespaces/${ns}/appgroups/${encodeURIComponent(identity.group)}`)).data
-  const workloadName = (appGroup.status?.items || []).find(item => item.kind === 'Deployment' && item.name === identity.group)?.name
-  if (!workloadName) throw new Error('未找到站点主应用')
-  const application = (await panelAxios.get(`/apis/apps/v1/namespaces/${ns}/deployments/${encodeURIComponent(workloadName)}`)).data
-  let directory = null, directoryError = '', tool = null, gatewayError = '', service = null
+  const context = await loadSiteApplication(panelAxios, identity)
+  const { appGroup, application, namespace, toolNamespace } = context
+  let directory = null, directoryError = '', tool = null, gatewayError = ''
   try { directory = resolveSiteDirectory(application, appGroup) } catch (error) { directoryError = error.message }
-  try { service = (await panelAxios.get(`/api/v1/namespaces/${ns}/services/${encodeURIComponent(workloadName)}`)).data }
-  catch (error) { if (error.response?.status !== 404) throw error }
-  if (identity.toolName) {
-    try { tool = (await panelAxios.get(`/apis/apps/v1/namespaces/${ns}/deployments/${encodeURIComponent(identity.toolName)}`)).data }
-    catch (error) { if (error.response?.status !== 404) gatewayError = error.response?.data?.message || error.message }
+  const service = await readSiteService(panelAxios, context)
+  if (context.hasTool) {
+    try {
+      const candidate = await readSiteTool(panelAxios, context)
+      if (toolNamespace !== namespace) throw new Error('网关与主应用位于不同命名空间，不能共用同一 Ingress')
+      tool = candidate
+    } catch (error) { if (error.response?.status !== 404) gatewayError = error.response?.data?.message || error.message }
   }
   let gateway = null
   const declared = !!(tool?.metadata?.annotations?.[GATEWAY_CONFIG] && tool?.metadata?.annotations?.[GATEWAY_CONTAINERS])
@@ -54,15 +47,16 @@ export async function loadSiteContext() {
     try { gateway = gatewayConfig(application, tool, service) } catch (error) { gatewayError = error.message }
   }
   const legacyEnabled = !!tool && !/(^|\/)pause(?::|@|$)/.test(tool.spec?.template?.spec?.containers?.[0]?.image || '')
-  const ingresses = (await panelAxios.get(`/apis/networking.k8s.io/v1/namespaces/${ns}/ingresses`)).data?.items
+  const gatewayEnabled = gateway?.enabled ?? legacyEnabled
+  const gatewayService = gatewayEnabled ? await readSiteService(panelAxios, context, tool) : null
+  const ingresses = (await panelAxios.get(resourcePaths(namespace).ingresses)).data?.items
   if (!Array.isArray(ingresses)) throw new Error('域名列表读取失败')
   const services = [application.metadata.name, tool?.metadata?.name].filter(Boolean)
-  const entries = ingresses.flatMap(ingress => (ingress.spec?.rules || [])
+  const entries = ingresses.filter(ingress => siteResourceMatches(context, ingress)).flatMap(ingress => (ingress.spec?.rules || [])
     .filter(rule => rule.host && rule.http?.paths?.some(path => services.includes(path.backend?.service?.name)))
     .map(rule => ({ host: rule.host, child: !!ingress.metadata.labels?.['w7.cc/ingress-rootname'] })))
-  const declaredHostname = defaultHostname(appGroup)
-  const hostname = entries.some(entry => entry.host === declaredHostname) ? declaredHostname : (entries.find(entry => !entry.child) || entries[0])?.host || declaredHostname
-  return { ...identity, appGroup, application, service, tool, directory, directoryError, gateway, gatewayError,
+  const hostname = defaultHostname(appGroup, entries)
+  return { ...identity, ...context, service, tool, directory, directoryError, gateway, gatewayError,
     hostname, gatewayAvailable: declared || legacyEnabled || !!gatewayError,
-    gatewayEnabled: gateway?.enabled ?? legacyEnabled }
+    gatewayEnabled, gatewayService }
 }

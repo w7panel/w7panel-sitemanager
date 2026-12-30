@@ -30,11 +30,19 @@ Create chart name and version as used by the chart label.
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
-{{/*
-Common labels
-*/}}
+{{- define "tradition-tool.groupName" -}}
+{{- if and .Release.Namespace (ne .Release.Namespace "default") -}}{{ .Release.Namespace }}.{{- end -}}
+{{- .Release.Name -}}
+{{- end }}
+
+{{- define "tradition-tool.groupLabels" -}}
+w7panel.com/group-name: {{ include "tradition-tool.groupName" . | quote }}
+w7.cc/group-name: {{ include "tradition-tool.groupName" . | quote }}
+{{- end }}
+
 {{- define "tradition-tool.labels" -}}
 helm.sh/chart: {{ include "tradition-tool.chart" . }}
+{{ include "tradition-tool.groupLabels" . }}
 {{ include "tradition-tool.selectorLabels" . }}
 {{- if .Chart.AppVersion }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
@@ -71,8 +79,10 @@ Create the name of the service account to use
 {{- $result := dict "selection" (dict) "containers" (dict) -}}
 {{- if .Values.preserveRuntimeConfig -}}
   {{- $existing := lookup "apps/v1" "Deployment" .Release.Namespace (include "tradition-tool.fullname" .) -}}
-  {{- $raw := dig "metadata" "annotations" "w7.cc/tradition-runtime-config" "{}" ($existing | default dict) -}}
-  {{- $selection := mustFromJson $raw -}}
+  {{- $annotations := dig "metadata" "annotations" (dict) ($existing | default dict) -}}
+  {{- $legacy := dig "w7panel.com/tradition-runtime-config" (dig "w7.cc/tradition-runtime-config" "{}" $annotations) $annotations -}}
+  {{- $raw := dig "addon.w7panel.com/tradition-runtime-config" $legacy $annotations -}}
+  {{- $selection := mustFromJson ($raw | default "{}") -}}
   {{- if not (kindIs "map" $selection) -}}{{- fail "tool runtime config must be a JSON object" -}}{{- end -}}
   {{- if and (hasKey $selection "servicePorts") (not (kindIs "bool" $selection.servicePorts)) -}}{{- fail "tool runtime servicePorts must be a boolean" -}}{{- end -}}
   {{- if and (hasKey $selection "containers") (not (kindIs "map" $selection.containers)) -}}{{- fail "tool runtime containers must be an object" -}}{{- end -}}

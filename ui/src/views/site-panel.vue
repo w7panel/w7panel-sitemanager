@@ -24,7 +24,11 @@ export default {
       try {
         const getUrl = window.$wujie?.props?.getSitePanelUrl
         if (typeof getUrl !== 'function') throw new Error('当前面板暂不支持内置文件管理、终端和日志，请升级面板后重试。')
-        const url = new URL(getUrl(this.view))
+        const { appGroup, application, namespace, workloadName } = this.context
+        const url = new URL(getUrl(this.view, {
+          groupUid: appGroup.metadata.uid, workload: workloadName,
+          resourceNamespace: namespace, workloadUid: application.metadata.uid
+        }))
         const token = new URLSearchParams(url.hash.slice(1)).get('paneltoken')
         if (!token?.trim()) throw new Error('站点工具登录凭据缺失，请刷新面板后重试。')
         this.src = url.href

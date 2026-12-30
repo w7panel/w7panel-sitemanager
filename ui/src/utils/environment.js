@@ -10,8 +10,8 @@ export const emitWujieEvent = (eventName, ...args) => {
     return window.$wujie?.bus?.$emit?.(eventName, ...args)
 }
 
-export const reloadEnvironment = (environmentName) => {
-    return panelAxios.patch("/apis/apps/v1/namespaces/default/deployments/" + environmentName, {
+export const reloadEnvironment = (environmentName, namespace) => {
+    return panelAxios.patch(`/apis/apps/v1/namespaces/${encodeURIComponent(namespace)}/deployments/${encodeURIComponent(environmentName)}`, {
         spec: {
             template: {
                 metadata: { labels: { reload: String(Date.now()) } }

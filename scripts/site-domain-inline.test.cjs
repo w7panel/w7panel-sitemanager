@@ -104,6 +104,7 @@ test('enabling inline HTTPS updates the selected domain while preserving routing
   assert.deepEqual(saved.spec.tls, [{ hosts: ['site.example.com'], secretName: 'primary-tls' }])
   assert.equal(saved.spec.ingressClassName, 'higress')
   assert.equal(saved.metadata.annotations['cert-manager.io/cluster-issuer'], 'w7-letsencrypt-prod')
+  assert.equal(saved.metadata.annotations['addon.w7panel.com/ssl-redirect'], 'false')
   assert.equal(saved.metadata.annotations['custom.example.com/keep'], 'original')
   assert.deepEqual(saved.metadata.labels, before[0].metadata.labels)
   assert.deepEqual(stored.get('alias'), before[1])
@@ -114,13 +115,14 @@ test('enabling inline HTTPS updates the selected domain while preserving routing
 
 test('disabling inline HTTPS removes certificate configuration without changing domain routing', async () => {
   const value = ingress('primary', 'site.example.com', true)
-  Object.assign(value.metadata.annotations, { 'w7.cc/dns-profile': 'old', 'w7.cc/dns-grant': 'old-grant' })
+  Object.assign(value.metadata.annotations, { 'w7.cc/dns-profile': 'old', 'w7.cc/dns-grant': 'old-grant',
+    'addon.w7panel.com/ssl-redirect': 'false', 'w7panel.com/ssl-redirect': 'true' })
   const { ctx, calls, stored } = harness({ resources: [value] })
   await ctx.toggleHttps(ctx.rows[0], false)
   const saved = stored.get('primary')
   assert.equal(saved.spec.tls, undefined)
   assert.deepEqual(saved.spec.rules, value.spec.rules)
-  for (const key of ['cert-manager.io/cluster-issuer', 'cert-manager.io/renew-before', 'w7.cc/ssl-redirect', 'w7.cc/dns-profile', 'w7.cc/dns-grant'])
+  for (const key of ['cert-manager.io/cluster-issuer', 'cert-manager.io/renew-before', 'addon.w7panel.com/ssl-redirect', 'w7panel.com/ssl-redirect', 'w7.cc/ssl-redirect', 'w7.cc/dns-profile', 'w7.cc/dns-grant'])
     assert.equal(saved.metadata.annotations[key], undefined)
   assert.equal(saved.metadata.annotations['custom.example.com/keep'], 'original')
   assert.equal(ctx.rows[0].auto, false)

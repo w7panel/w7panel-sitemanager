@@ -1,20 +1,28 @@
+import { checkDomainTemplate, siteResourceMatches } from './site-application'
+import { groupLabels } from './runtime-config'
+import { ingressAnnotations } from './ingress-config'
 import panelAxios from './panel'
-import { normalizeDomain, ingressApi, domainHttpsState, nginxDomainChange, SITE_DOMAIN } from './site-domain'
+import { normalizeDomain, ingressApi, domainHttpsState, nginxDomainChange, ingressReleaseAnnotations, SITE_DOMAIN } from './site-domain'
 
 const clone = value => JSON.parse(JSON.stringify(value))
 const dnsName = value => String(value || '').toLowerCase().replace(/\.$/, '')
 const detail = error => error.response?.data?.message || error.message || '域名更新失败'
 const PATCH = { headers: { 'Content-Type': 'application/json-patch+json' } }
 
+// Renaming/removing a host affects every path under it, including shared routes.
+function ownsPaths(context, rule) {
+  const services = [context.application?.metadata?.name, context.tool?.metadata?.name].filter(Boolean)
+  const paths = rule.http?.paths || []
+  return paths.length > 0 && paths.every(path => services.includes(path.backend?.service?.name))
+}
+
 export function canEditDomain(context, ingress, host) {
   if (!dnsName(host) || !ingress) return false
   if (!ingress.metadata?.uid || !ingress.metadata.resourceVersion
     || (ingress.metadata.namespace && ingress.metadata.namespace !== context.namespace)) return false
-  const owner = ingress.metadata.annotations?.[SITE_DOMAIN]
-  if (owner && owner !== context.group) return false
-  const services = [context.application?.metadata?.name, context.tool?.metadata?.name].filter(Boolean)
+  if (!siteResourceMatches(context, ingress)) return false
   const rules = (ingress.spec?.rules || []).filter(rule => dnsName(rule.host) === dnsName(host))
-  return !!rules.length && rules.every(rule => rule.http?.paths?.some(path => services.includes(path.backend?.service?.name)))
+  return !!rules.length && rules.every(rule => ownsPaths(context, rule))
 }
 
 export function matchingDnsProfiles(profiles, host) {
@@ -72,10 +80,7 @@ function sameDerivedEntry(entry, expected) {
 }
 
 function assertDerivedRootSite(context, root) {
-  const owner = root.metadata.annotations?.[SITE_DOMAIN]
-  const services = [context.application?.metadata?.name, context.tool?.metadata?.name].filter(Boolean)
-  if ((root.metadata.namespace && root.metadata.namespace !== context.namespace) || (owner && owner !== context.group)
-    || !(root.spec?.rules || []).some(rule => rule.http?.paths?.some(path => services.includes(path.backend?.service?.name))))
+  if (!siteResourceMatches(context, root) || !root.spec?.rules?.length || !ownsPaths(context, root.spec.rules[0]))
     throw new Error('域名分组已不属于当前站点，请刷新检查')
 }
 
@@ -209,7 +214,8 @@ async function finish(context, pending, saved, source = null) {
 }
 
 export async function verifySiteDomainRename(context, pending) {
-  if (!pending?.body?.metadata?.name || pending.namespace !== context.namespace || pending.group !== context.group)
+  if (!pending?.body?.metadata?.name || pending.namespace !== context.namespace || pending.group !== context.group
+    || (pending.groupUid && pending.groupUid !== context.appGroup?.metadata?.uid))
     throw new Error('域名提交信息不完整，请刷新检查')
   if (pending.derived) {
     const observed = await readDerivedRoot(context, pending)
@@ -244,6 +250,7 @@ export async function renameSiteDomain(context, original, value, profileId = '',
   const oldHost = dnsName(selectedHost), host = normalizeDomain(value)
   if (!canEditDomain(context, original, oldHost)) throw new Error('未找到当前站点对应的域名路由，请刷新后重试')
   if (host === oldHost) return { ingress: original, warning: '', unchanged: true }
+  checkDomainTemplate(context.appGroup, host)
   const base = ingressApi(context.namespace)
   const current = (await panelAxios.get(`${base}/${encodeURIComponent(original.metadata.name)}`)).data
   if (current?.metadata?.uid !== original.metadata.uid || current.metadata.resourceVersion !== original.metadata.resourceVersion)
@@ -258,7 +265,9 @@ export async function renameSiteDomain(context, original, value, profileId = '',
   if (all.some(item => item.spec?.rules?.some(rule => dnsName(rule.host) === host))) throw new Error('该域名已经存在，请使用其他域名')
   if (current.metadata.labels?.['w7.cc/ingress-rootname']) return renameDerivedDomain(context, current, host, oldHost, profileId, all)
   const state = domainHttpsState(current, oldHost), auto = state.auto
-  let body = clone(current), annotations = body.metadata.annotations || (body.metadata.annotations = {})
+  const body = clone(current)
+  const annotations = ingressAnnotations(body.metadata.annotations)
+  body.metadata.annotations = annotations
   let targets = []
   body.spec.rules.forEach((rule, index) => {
     if (dnsName(rule.host) === oldHost) { rule.host = host; targets.push(index) }
@@ -292,13 +301,14 @@ export async function renameSiteDomain(context, original, value, profileId = '',
     for (const key of ['uid', 'resourceVersion', 'generation', 'creationTimestamp', 'managedFields', 'selfLink', 'deletionTimestamp', 'deletionGracePeriodSeconds']) delete body.metadata[key]
     delete body.status
     for (const key of ['parents', 'parentsPath', 'w7.cc/ingress-rootname', 'w7.cc/hide']) delete body.metadata.labels?.[key]
+    body.metadata.labels = { ...body.metadata.labels, ...groupLabels(context.group) }
     delete body.metadata.annotations?.['w7.cc/child-hosts']
     body.metadata.ownerReferences = (body.metadata.ownerReferences || []).filter(owner => owner.kind !== 'Ingress')
     if (!body.metadata.ownerReferences.some(owner => owner.uid === context.appGroup.metadata.uid)) body.metadata.ownerReferences.push({
-      apiVersion: context.appGroup.apiVersion || 'w7panel.w7.com/v1alpha1', kind: context.appGroup.kind || 'AppGroup', name: context.group, uid: context.appGroup.metadata.uid
+      apiVersion: context.appGroup.apiVersion || 'w7panel.com/v1alpha1', kind: context.appGroup.kind || 'AppGroup', name: context.group, uid: context.appGroup.metadata.uid
     })
-    annotations = body.metadata.annotations
     annotations[SITE_DOMAIN] = context.group
+    Object.assign(annotations, ingressReleaseAnnotations(context))
     delete annotations['w7.cc/dns-profile']; delete annotations['w7.cc/dns-grant']
     annotations['cert-manager.io/cluster-issuer'] = 'w7-letsencrypt-prod'
     targets = selected.map((_, index) => index)
@@ -381,6 +391,7 @@ export async function removeSiteDomain(context, original, host) {
   // Removing a parent Ingress would also delete its derived domains.
   const remaining = remainingIngress(current, oldHost)
   if (remaining) { await panelAxios.put(url, remaining); return }
+  if (current.spec.defaultBackend) throw new Error('当前入口包含默认后端，请在面板域名管理中调整')
   if (childEntries(current).length) throw new Error('当前入口仍关联其他域名，请先在面板域名管理中解除分组，避免同时删除其他域名')
   await panelAxios.delete(url, {
     data: { apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid: current.metadata.uid, resourceVersion: current.metadata.resourceVersion } }

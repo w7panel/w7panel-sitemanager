@@ -21,7 +21,7 @@
                         </el-tabs>
                     </div>
                     <div style="flex: 1;padding-left: 20px;min-height: 490px;overflow: hidden;">
-                        <Extensions ref="extensions" @silentBuild="silentBuildExtensions" @kill="kill"
+                        <Extensions ref="extensions" :namespace="namespace" @silentBuild="silentBuildExtensions" @kill="kill"
                             @addExtensions="addExtensions" @removeExtension="removeExtension"
                             @viewInstallLog="openInstallLog"
                             v-show="tab === 'extensions'"
@@ -188,10 +188,13 @@
     </main>
 </template>
 <script>
+import { loadImageMetadata } from '@/utils/runtime-config'
 import Extensions from '@/components/environment/Extensions.vue';
 import DisableFunctions from '@/components/environment/DisableFunctions.vue';
 import panelAxios from "@/utils/panel";
 import { buildSedUpdateCommand, buildWriteFileCommand } from "@/utils/shell";
+import { loadSiteApplication, resourcePaths } from '@/utils/site-application'
+import { siteIdentity } from '@/utils/site-context'
 import { reloadEnvironment, emitWujieEvent, applyEnvironmentBuildImage } from '@/utils/environment'
 import Editor from '@/components/Editor.vue'
 export default {
@@ -294,7 +297,7 @@ export default {
             fpmConfigContentLoaded: false,
             logLines: 200,
             customExtensions: [],
-            appName: '',
+            namespace: '',
             customCommands: '',
             isPHP: false,
             podPollTimer: null,
@@ -323,15 +326,21 @@ export default {
     },
     async created() {
         const props = window.$wujie?.props || {}
-        this.containerName = String(props.frontend_props?.environment_appgroup
-            || props.group || props.appgroup || '').replace(/_/g, '-')
-
+        const identity = siteIdentity(props)
+        const environment = String(props.frontend_props?.environment_appgroup || '').replace(/_/g, '-')
         try {
-            if (!this.containerName) {
-                throw new Error('未获取到环境应用名称，请从应用的环境配置入口打开')
-            }
-            const containerYaml = await this.getYamlInfo()
-            await this.getAppYamlInfo(containerYaml)
+            const group = identity.group || environment
+            const current = await loadSiteApplication(panelAxios, {
+                ...identity, group,
+                workload: environment && environment !== group ? environment : undefined
+            })
+            this.namespace = current.namespace
+            this.containerName = current.workloadName
+            this.getYamlInfo(current.application)
+            const image = await loadImageMetadata(panelAxios, current, this.execContainerName, { environment: true })
+            this.version = this.getImageVersion(this.imageName, image.template)
+            this.isPHP = String(image.language || '').toLowerCase() === 'php'
+            this.tab = this.isPHP ? 'extensions' : 'custom_commands'
             const res = await this.getDefaultPod()
             const pod = this.findDefaultPod(res.data?.items || [])
             if (!pod) {
@@ -375,7 +384,7 @@ export default {
             }
         },
         getExtensionsDir() {
-            panelAxios.exec(this.execContainerName, this.podName, "php-config --extension-dir").then(res => {
+            this.exec("php-config --extension-dir").then(res => {
                 this.extensionsDir = res.data.trim()
             })
         },
@@ -392,30 +401,8 @@ export default {
                 .join('(.+?)')
             return imageFileName.match(new RegExp(`^${versionPattern}$`))?.[1] || ''
         },
-        async getAppYamlInfo(containerYaml) {
-            let appYaml = containerYaml
-            if (this.appName !== this.containerName) {
-                try {
-                    appYaml = (await panelAxios.get(`/apis/apps/v1/namespaces/default/deployments/${encodeURIComponent(this.appName)}`)).data
-                } catch (error) {
-                    if (error?.response?.status !== 404) throw error
-                }
-            }
-            let annotations = {
-                ...containerYaml.metadata?.annotations,
-                ...containerYaml.spec?.template?.metadata?.annotations,
-                ...appYaml.metadata?.annotations,
-                ...appYaml.spec?.template?.metadata?.annotations
-            }
-            try {
-                const appGroup = (await panelAxios.get(`/apis/w7panel.w7.com/v1alpha1/namespaces/default/appgroups/${encodeURIComponent(this.appName)}`)).data
-                annotations = { ...annotations, ...appGroup.metadata?.annotations }
-            } catch (error) {
-                if (error?.response?.status !== 404) throw error
-            }
-            this.version = this.getImageVersion(this.imageName, annotations['w7.cc/image_template'])
-            this.isPHP = String(annotations['w7.cc/image_language'] || '').toLowerCase() === 'php'
-            this.tab = this.isPHP ? 'extensions' : 'custom_commands'
+        exec(command) {
+            return panelAxios.exec(this.execContainerName, this.podName, command, this.namespace)
         },
         saveCustomCommands() {
             this.changeContainerYaml('dockerfile_custom_commands', this.customCommands).then(() => {
@@ -424,48 +411,41 @@ export default {
                 this.$message.error('保存失败')
             })
         },
-        getYamlInfo() {
-            return this.getContainerYaml().then(res => {
-                const deploymentLabels = res.data.metadata?.labels || {}
-                const podLabels = res.data.spec?.template?.metadata?.labels || {}
-                const containers = res.data.spec?.template?.spec?.containers || []
-                const identifie = deploymentLabels['w7.cc/identifie'] || podLabels['w7.cc/identifie']
-                this.execContainerName = (containers.find(item => item.name === identifie) || containers[0])?.name || ''
-                if (!this.execContainerName) throw new Error('环境应用中未找到可用容器')
-                this.podSelector = Object.entries(res.data.spec?.selector?.matchLabels || {})
-                    .map(([key, value]) => `${key}=${value}`).join(',') || `app=${this.containerName}`
-                const currentImageName = this.getTargetContainerSpec(res.data)?.image || ''
-                this.currentImageName = currentImageName
-                this.imageName = currentImageName
-                if (this.imageName.includes('registry.local.w7.cc')) {
-                    this.imageName = this.imageName.replace('registry.local.w7.cc/', '')
-                    this.imageName = this.imageName.replace(/-\d+$/, '')
-                }
-                const podAnnotations = res.data.spec?.template?.metadata?.annotations || {}
-                const rootfsRwLayer = podAnnotations['sysbox/rootfs-rw-layer']
-                this.skipImageBuild = rootfsRwLayer !== undefined
-                    && rootfsRwLayer !== null
-                    && String(rootfsRwLayer).trim() !== ''
-                const annotations = res.data.metadata?.annotations || {}
-                this.pushImageName = annotations['w7.cc/push-image-name'] || ''
-                this.customCommands = annotations['w7.cc/dockerfile_custom_commands'] || ''
-                this.customExtensions = annotations['w7.cc/custom_php_extensions'] ? JSON.parse(annotations['w7.cc/custom_php_extensions']) : []
-                this.appName = annotations['w7.cc/group-name']
-                    || window.$wujie?.props?.group || window.$wujie?.props?.appgroup || this.containerName
-                return res.data
-            })
+        getYamlInfo(deployment) {
+            const deploymentLabels = deployment.metadata?.labels || {}
+            const podLabels = deployment.spec?.template?.metadata?.labels || {}
+            const containers = deployment.spec?.template?.spec?.containers || []
+            const identifie = deploymentLabels['w7panel.com/identifie'] || podLabels['w7panel.com/identifie']
+                || deploymentLabels['w7.cc/identifie'] || podLabels['w7.cc/identifie']
+            this.execContainerName = (containers.find(item => item.name === identifie) || containers[0])?.name || ''
+            if (!this.execContainerName) throw new Error('环境应用中未找到可用容器')
+            this.podSelector = Object.entries(deployment.spec?.selector?.matchLabels || {})
+                .map(([key, value]) => `${key}=${value}`).join(',') || `app=${this.containerName}`
+            const currentImageName = this.getTargetContainerSpec(deployment)?.image || ''
+            this.currentImageName = currentImageName
+            this.imageName = currentImageName
+            if (this.imageName.includes('registry.local.w7.cc')) {
+                this.imageName = this.imageName.replace('registry.local.w7.cc/', '')
+                this.imageName = this.imageName.replace(/-\d+$/, '')
+            }
+            const podAnnotations = deployment.spec?.template?.metadata?.annotations || {}
+            const rootfsRwLayer = podAnnotations['sysbox/rootfs-rw-layer']
+            this.skipImageBuild = rootfsRwLayer !== undefined
+                && rootfsRwLayer !== null
+                && String(rootfsRwLayer).trim() !== ''
+            const annotations = deployment.metadata?.annotations || {}
+            this.pushImageName = annotations['w7.cc/push-image-name'] || ''
+            this.customCommands = annotations['w7.cc/dockerfile_custom_commands'] || ''
+            this.customExtensions = annotations['w7.cc/custom_php_extensions'] ? JSON.parse(annotations['w7.cc/custom_php_extensions']) : []
         },
         kill() {
             this.getDefaultPod().then(res => {
                 const items = res.data?.items || []
-                panelAxios.execall(this.execContainerName, items.map(item => item.metadata.name), "kill -USR2 1")
+                panelAxios.execall(this.execContainerName, items.map(item => item.metadata.name), "kill -USR2 1", this.namespace)
             })
         },
-        getContainerYaml() {
-            return panelAxios.get(`/apis/apps/v1/namespaces/default/deployments/${encodeURIComponent(this.containerName)}`)
-        },
         changeContainerYaml(key, value) {
-            return panelAxios.patch(`/apis/apps/v1/namespaces/default/deployments/${this.containerName}`, {
+            return panelAxios.patch(`${resourcePaths(this.namespace).deployments}/${encodeURIComponent(this.containerName)}`, {
                 "metadata": {
                     "annotations": {
                         ['w7.cc/' + key]: value
@@ -518,7 +498,7 @@ export default {
             if (!force && this.fpmConfigContentLoaded) {
                 return Promise.resolve(this.fpmConfigContentCache)
             }
-            return panelAxios.exec(this.execContainerName, this.podName, 'cat /usr/local/etc/php-fpm.d/www.conf').then(res => {
+            return this.exec('cat /usr/local/etc/php-fpm.d/www.conf').then(res => {
                 this.fpmConfigContentCache = res.data || ''
                 this.fpmConfigContentLoaded = true
                 return this.fpmConfigContentCache
@@ -531,7 +511,7 @@ export default {
         },
         loadPhpIniContent() {
             const command = 'if [ -s /usr/local/etc/php/php.ini ]; then cat /usr/local/etc/php/php.ini; else cat /usr/local/etc/php/php.ini-production; fi'
-            panelAxios.exec(this.execContainerName, this.podName, command).then(res => {
+            this.exec(command).then(res => {
                 this.iniContent = res.data || ''
             })
         },
@@ -539,7 +519,7 @@ export default {
             const keys = this.iniSettingDefs.map(item => item.key)
             const keyLines = keys.map(key => `keys["${key}"]=1;`).join(' ')
             const command = `FILE=/usr/local/etc/php/php.ini; if [ ! -s "$FILE" ]; then FILE=/usr/local/etc/php/php.ini-production; fi; awk -F'=' 'BEGIN{${keyLines}} {line=$0; sub(/^[ \\t]+/, "", line); if (line ~ /^;/) {sub(/^;/, "", line)} split(line, parts, "="); key=parts[1]; gsub(/[ \\t]+$/, "", key); keyLower=tolower(key); if (keyLower in keys) { if (!(keyLower in found)) { value=line; sub(/^[^=]*=/, "", value); gsub(/^[ \\t]+|[ \\t]+$/, "", value); print keyLower "|" value; found[keyLower]=1 } } } END{for (k in keys) if (!(k in found)) print k "|"}' "$FILE"`
-            panelAxios.exec(this.execContainerName, this.podName, command).then(res => {
+            this.exec(command).then(res => {
                 const parsed = this.parseIniOutput(res.data || '')
                 this.iniSettingDefs.forEach(item => {
                     if (parsed[item.key] !== undefined && parsed[item.key] !== '') {
@@ -550,7 +530,7 @@ export default {
         },
         loadDisableFunctions() {
             const command = `FILE=/usr/local/etc/php/php.ini; if [ ! -s "$FILE" ]; then FILE=/usr/local/etc/php/php.ini-production; fi; awk -F'=' '{line=$0; sub(/^[ \\t]+/, "", line); if (line ~ /^;/) {sub(/^;/, "", line)} split(line, parts, "="); key=parts[1]; gsub(/[ \\t]+$/, "", key); if (tolower(key) == "disable_functions") { value=line; sub(/^[^=]*=/, "", value); gsub(/^[ \\t]+|[ \\t]+$/, "", value); print value; exit } }' "$FILE"`
-            panelAxios.exec(this.execContainerName, this.podName, command).then(res => {
+            this.exec(command).then(res => {
                 this.disableFunctions = res.data ? res.data.trim() : ''
             })
         },
@@ -571,7 +551,7 @@ export default {
             ]
             const keyLines = keys.map(key => `keys["${key}"]=1;`).join(' ')
             const command = `FILE=/usr/local/etc/php-fpm.d/www.conf; if [ ! -f "$FILE" ]; then exit 0; fi; awk -F'=' 'BEGIN{${keyLines}} {line=$0; sub(/^[ \\t]+/, "", line); commented=(line ~ /^;/); if (commented) {sub(/^;/, "", line)} split(line, parts, "="); key=parts[1]; gsub(/[ \\t]+$/, "", key); keyLower=tolower(key); if (keyLower in keys) { if (!(keyLower in found)) { value=line; sub(/^[^=]*=/, "", value); gsub(/^[ \\t]+|[ \\t]+$/, "", value); state=commented ? "commented" : "active"; print keyLower "|" state "|" value; found[keyLower]=1 } } } END{for (k in keys) if (!(k in found)) print k "|missing|"}' "$FILE"`
-            panelAxios.exec(this.execContainerName, this.podName, command).then(res => {
+            this.exec(command).then(res => {
                 const parsed = this.parseFpmOutput(res.data || '')
 
                 const setValue = (key, targetKey, fallback) => {
@@ -617,7 +597,7 @@ export default {
             const command = customCommand + (options.installCommand || '')
             if (this.skipImageBuild) {
                 const execute = command.trim()
-                    ? panelAxios.exec(this.execContainerName, this.podName, command)
+                    ? this.exec(command)
                     : Promise.resolve()
                 return execute.then(() => {
                     this.buildLoading = false
@@ -643,6 +623,7 @@ export default {
             const pushImageName = applyEnvironmentBuildImage('registry.local.w7.cc', this.imageName);
             this.pushImageName = pushImageName
             emitWujieEvent('buildContainerImage', {
+                namespace: this.namespace,
                 podName: this.podName,
                 cmd: command,
                 containerName: this.execContainerName,
@@ -654,7 +635,7 @@ export default {
                     this.pollRunningDefaultPod(true)
                 }, 3000)
             }, () => {
-                reloadEnvironment(this.containerName.replace(/_/g, '-'))
+                reloadEnvironment(this.containerName, this.namespace)
                 this.pushImageName = this.currentImageName
                 setTimeout(async () => {
                     this.pollRunningDefaultPod(false)
@@ -663,7 +644,7 @@ export default {
             })
         },
         getDefaultPod() {
-            return panelAxios.get('/api/v1/namespaces/default/pods?labelSelector=' + encodeURIComponent(this.podSelector))
+            return panelAxios.get(resourcePaths(this.namespace).pods + '?labelSelector=' + encodeURIComponent(this.podSelector))
         },
         getTargetContainerSpec(resource) {
             const containers = resource?.spec?.template?.spec?.containers
@@ -779,7 +760,7 @@ export default {
             const wasExists = this.installLogExists
             const requestedOffset = wasExists ? this.installLogOffset : 0
             this.installLogRequesting = true
-            return panelAxios.exec(this.execContainerName, this.podName, this.getInstallLogCommand(updateContent, requestedOffset)).then(res => {
+            return this.exec(this.getInstallLogCommand(updateContent, requestedOffset)).then(res => {
                 const marker = '__W7_INSTALL_LOG_EXISTS__:'
                 const output = typeof res.data === 'string' ? res.data : ''
                 const headerEnd = output.indexOf('\n')
@@ -874,7 +855,7 @@ export default {
         },
         executeFpmToggleCommand({ cmd, value, loadingKey, enabledKey, successText, failureText, reload }) {
             this[loadingKey] = true
-            return panelAxios.exec(this.execContainerName, this.podName, cmd).then(() => {
+            return this.exec(cmd).then(() => {
                 this.$message.success(value ? successText.enabled : successText.disabled)
                 this.invalidateFpmConfigCache()
                 this.kill()
@@ -986,7 +967,7 @@ export default {
             this.getFpmConfigContent(force).then(fpmContent => {
                 this.loadStatusEnabled = this.checkConfigEnabled(fpmContent, 'pm.status_path')
 
-                panelAxios.exec(this.execContainerName, this.podName, String.raw`php -r '
+                this.exec(String.raw`php -r '
             $host = "127.0.0.1";
             $port = 9000;
             $path = "/status";
@@ -1081,7 +1062,7 @@ export default {
                     this[options.contentKey] = options.emptyPathMessage
                     return null
                 }
-                return panelAxios.exec(this.execContainerName, this.podName, `tail -n ${this.logLines} ${logPath} 2>&1 || echo '${options.unreadableText}'`).then(logRes => {
+                return this.exec(`tail -n ${this.logLines} ${logPath} 2>&1 || echo '${options.unreadableText}'`).then(logRes => {
                     this[options.contentKey] = options.formatContent
                         ? options.formatContent(logRes.data)
                         : (logRes.data || options.emptyContent)
@@ -1134,7 +1115,7 @@ export default {
             }, force)
         },
         executeSaveCommand(cmd, options = {}) {
-            return panelAxios.exec(this.execContainerName, this.podName, cmd).then(() => {
+            return this.exec(cmd).then(() => {
                 this.$message.success('保存成功')
                 options.onSuccess?.()
                 this.kill()

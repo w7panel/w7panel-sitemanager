@@ -25,8 +25,9 @@ metadata:
   labels:
     {{- include "tradition-tool.labels" . | nindent 4 }}
   annotations:
+    w7panel.com/group-name: {{ include "tradition-tool.groupName" . | quote }}
     title: 传统应用工具
-    w7.cc.app/title: 传统应用工具
+    w7panel.com/title: 传统应用工具
     w7.cc/create-svc: 'false'
     {{/* 工具自行声明网关能力与自身 Service；主应用和直连端口由 UI 查询 AppGroup、Service。 */}}
     w7.cc/tradition-gateway: {{ dict "toolService" (include "tradition-tool.fullname" .) "toolPort" $toolPort | toJson | quote }}
@@ -34,7 +35,7 @@ metadata:
     w7.cc/tradition-gateway-containers: {{ dict "enabled" (include "tradition-tool.gatewayContainer" (dict "root" . "enabled" true) | fromYaml) "disabled" (include "tradition-tool.gatewayContainer" (dict "root" . "enabled" false) | fromYaml) | toJson | quote }}
     {{/* 升级时仅沿用工具自身标记的运行配置，未标记字段继续跟随新版 Chart。 */}}
     {{- if $runtime.selection }}
-    w7.cc/tradition-runtime-config: {{ $runtime.selection | toJson | quote }}
+    addon.w7panel.com/tradition-runtime-config: {{ $runtime.selection | toJson | quote }}
     {{- end }}
 spec:
   {{- if not .Values.autoscaling.enabled }}
@@ -46,12 +47,14 @@ spec:
   template:
     metadata:
       annotations:
-        w7.cc/tradition-tool-restart-revision: {{ .Release.Revision | quote }}
-        {{- with .Values.podAnnotations }}
+        app.w7panel.com/tradition-tool-restart-revision: {{ .Release.Revision | quote }}
+        {{- with omit .Values.podAnnotations "app.w7panel.com/tradition-tool-restart-revision" "w7panel.com/tradition-tool-restart-revision" "w7.cc/tradition-tool-restart-revision" }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
       labels:
         {{- include "tradition-tool.selectorLabels" . | nindent 8 }}
+        {{- include "tradition-tool.groupLabels" . | nindent 8 }}
+        w7panel.com/identifie: "w7-traditiontool"
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:

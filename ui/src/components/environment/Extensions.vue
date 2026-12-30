@@ -77,6 +77,7 @@ import phpExtensions from '@/config/php-extensions.json';
 
 export default {
     props: {
+        namespace: { type: String, required: true },
         version: {
             type: String,
             default: ''
@@ -196,7 +197,7 @@ export default {
             let command = ''
             command = type === 1 ? extension.enable_command : extension.disable_command
 
-            panelAxios.exec(this.name, this.podsName, command).then(() => {
+            panelAxios.exec(this.name, this.podsName, command, this.namespace).then(() => {
                 this.enableLoading = ''
                 this.getAllExtensions()
             }).catch(() => {
@@ -214,7 +215,7 @@ export default {
                     await new Promise((resolve) => {
                         emitWujieEvent('uploadFile', {
                             pid: {
-                                namespace: 'default',
+                                namespace: this.namespace,
                                 HostIp: this.hostIP,
                                 containerId: this.containerId,
                                 containerName: this.name,
@@ -227,7 +228,7 @@ export default {
                         })
                     })
                     const iniPath = `/usr/local/etc/php/conf.d/docker-php-ext-${this.addExtensionsForm.name}.ini`
-                    await panelAxios.exec(this.name, this.podsName, buildWriteFileCommand(iniPath, this.addExtensionsForm.iniContent))
+                    await panelAxios.exec(this.name, this.podsName, buildWriteFileCommand(iniPath, this.addExtensionsForm.iniContent), this.namespace)
                     this.$emit('addExtensions', {
                         name: this.addExtensionsForm.name,
                         is_custom: true
@@ -325,8 +326,8 @@ export default {
             })))
         },
         getInstallExtensions(supportExtensions) {
-            panelAxios.exec(this.name, this.podsName, 'php -m').then(async res => {
-                let extensionsList = await panelAxios.exec(this.name, this.podsName, `ls ${this.extensionsDir}`)
+            panelAxios.exec(this.name, this.podsName, 'php -m', this.namespace).then(async res => {
+                let extensionsList = await panelAxios.exec(this.name, this.podsName, `ls ${this.extensionsDir}`, this.namespace)
                 extensionsList = extensionsList?.data?.split('\n').filter(item => !!item).map(item => item.trim().replace('.so', '')).filter(item => !!item) || []
                 const enabledExtensions = parseExtensions(res.data) || []
                 const uninstallExtensions = supportExtensions.filter(item => !(extensionsList?.includes(item.name)))

@@ -9,7 +9,7 @@ const { compile } = require('../ui/node_modules/@vue/compiler-dom')
 const Vue = require('../ui/node_modules/vue')
 
 const root = path.resolve(__dirname, '../ui/src')
-const deploymentApi = '/apis/apps/v1/namespaces/default/deployments/site'
+const deploymentApi = '/apis/apps/v1/namespaces/tenant/deployments/site'
 const copy = value => JSON.parse(JSON.stringify(value))
 
 function node(tag = '', text = '') {
@@ -60,15 +60,15 @@ async function harness() {
       ] } } },
     status: { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 },
   }
-  const appGroup = { apiVersion: 'w7panel.w7.com/v1alpha1', kind: 'AppGroup',
-    metadata: { name: 'site', uid: 'group-uid', annotations: {} }, spec: { title: 'Site' },
-    status: { items: [{ kind: 'Deployment', name: 'site' }] } }
-  const service = { metadata: { name: 'site', namespace: 'tenant', resourceVersion: '1' },
+  const appGroup = { apiVersion: 'w7panel.com/v1alpha1', kind: 'AppGroup',
+    metadata: { name: 'site', uid: 'group-uid', labels: { 'w7panel.com/namespace': 'tenant' }, annotations: {} }, spec: { title: 'Site' },
+    status: { runtime: { items: [{ kind: 'Deployment', name: 'site' }] } } }
+  const service = { metadata: { name: 'site', namespace: 'tenant', resourceVersion: '1', labels: { 'w7panel.com/group-name': 'site' } },
     spec: { ports: [{ name: 'http', protocol: 'TCP', port: 80, targetPort: 'http' }] } }
   const api = {
     async get(url) {
       calls.push({ method: 'GET', url })
-      if (url.endsWith('/appgroups/site')) {
+      if (url === '/apis/w7panel.com/v1alpha1/appgroups/site') {
         if (failure === 'automatic-refresh' && calls.some(call => call.method === 'PATCH')) throw new Error('automatic refresh connection failed')
         return { data: copy(appGroup) }
       }

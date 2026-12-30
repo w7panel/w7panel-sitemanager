@@ -1,6 +1,9 @@
 <template>
   <div class="domains" v-loading="loading">
     <DomainParseAlert />
+    <p v-if="context.appGroup?.spec?.network?.domainTemplate" class="domain-help">
+      域名模板 {{ context.appGroup.spec.network.domainTemplate }}，请将 * 替换成一个域名片段，首尾使用字母或数字。
+    </p>
     <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon />
     <template v-for="row in rows" :key="row.key">
       <div class="domain-row">
@@ -51,6 +54,7 @@
 </template>
 <script>
 import { normalizeDomain, ingressApi, domainIngress, domainHttpsState, setAutoHttps, nginxDomainChange, SITE_DOMAIN } from '@/utils/site-domain'
+import { siteResourceMatches } from '@/utils/site-application'
 import { loadSiteContext } from '@/utils/site-context'
 import panelAxios from '@/utils/panel'
 import DomainParseAlert from './DomainParseAlert.vue'
@@ -65,12 +69,14 @@ export default {
     rows() {
       const rows = [], services = [this.context.application.metadata.name, this.context.tool?.metadata?.name].filter(Boolean)
       for (const ingress of this.ingresses) {
+        if (!siteResourceMatches(this.context, ingress)) continue
         for (const rule of ingress.spec?.rules || []) {
           if (!rule.host || !rule.http?.paths?.some(path => services.includes(path.backend?.service?.name))) continue
           if (rows.some(row => row.key === `${ingress.metadata.name}/${rule.host}`)) continue
           const { auto, https, editable } = domainHttpsState(ingress, rule.host)
-          rows.push({ key: `${ingress.metadata.name}/${rule.host}`, host: rule.host, ingress, https, auto, editable, canEdit: canEditDomain(this.context, ingress, rule.host),
-            removable: canEditDomain(this.context, ingress, rule.host) })
+          const canEdit = canEditDomain(this.context, ingress, rule.host)
+          rows.push({ key: `${ingress.metadata.name}/${rule.host}`, host: rule.host, ingress, https, auto,
+            editable: editable && canEdit, canEdit, removable: canEdit && (!ingress.spec.defaultBackend || ingress.spec.rules.some(item => item.host !== rule.host)) })
         }
       }
       return [
@@ -134,7 +140,8 @@ export default {
       try {
         if (normalizeDomain(draft.host) === String(draft.oldHost || '').trim().toLowerCase().replace(/\.$/, '')) { this.editDraft = null; this.editLoading = false; return }
         const context = await loadSiteContext()
-        if (context.group !== this.context.group || context.namespace !== this.context.namespace) throw new Error('站点上下文已变化，请刷新后重试')
+        if (context.group !== this.context.group || context.namespace !== this.context.namespace
+          || context.appGroup?.metadata?.uid !== this.context.appGroup?.metadata?.uid) throw new Error('站点上下文已变化，请刷新后重试')
         const result = await renameSiteDomain(context, draft.ingress, draft.host, draft.profileId, draft.oldHost)
         this.finishEdit(result, draft)
       } catch (error) {
@@ -148,7 +155,8 @@ export default {
       try {
         const draft = this.editDraft
         const context = await loadSiteContext()
-        if (context.group !== this.context.group || context.namespace !== this.context.namespace) throw new Error('站点上下文已变化，请刷新后重试')
+        if (context.group !== this.context.group || context.namespace !== this.context.namespace
+          || context.appGroup?.metadata?.uid !== this.context.appGroup?.metadata?.uid) throw new Error('站点上下文已变化，请刷新后重试')
         const result = await verifySiteDomainRename(context, draft.pending)
         if (result.applied === false) {
           if (draft.ingress && result.ingress?.metadata?.uid === draft.ingress.metadata.uid
@@ -225,6 +233,7 @@ export default {
         const current = (await panelAxios.get(url)).data
         if (!current || current.metadata.uid !== original.uid || current.metadata.resourceVersion !== original.resourceVersion)
           throw new Error('域名已被其他操作修改，请刷新后重试')
+        if (!siteResourceMatches(this.context, current)) throw new Error('域名入口已不属于当前站点')
         const ingress = setAutoHttps(current, draft.autoHttps)
         if (draft.autoHttps && draft.host.startsWith('*.')) {
           if (!draft.profileId) throw new Error('请选择已验证的泛域名 DNS 配置')
@@ -248,6 +257,8 @@ export default {
       try {
         const form = this.form, host = normalizeDomain(form.host)
         const context = await loadSiteContext()
+        if (context.group !== this.context.group || context.namespace !== this.context.namespace
+          || context.appGroup?.metadata?.uid !== this.context.appGroup?.metadata?.uid) throw new Error('站点上下文已变化，请刷新后重试')
         if (!form.ingress && this.whiteList.length && !this.whiteList.some(item => host.endsWith('.' + item.domain))) throw new Error('该域名不在当前可绑定范围内')
         if (!form.ingress && !form.ingressClass) throw new Error('未发现可用入口网关，请联系管理员检查')
         const all = (await panelAxios.get(ingressApi(context.namespace))).data?.items || []
@@ -255,7 +266,7 @@ export default {
         let ingress
         if (form.ingress) {
           ingress = all.find(item => item.metadata.name === form.ingress.metadata.name)
-          if (!ingress || ingress.metadata.resourceVersion !== form.ingress.metadata.resourceVersion) throw new Error('域名已被其他操作修改，请刷新重试')
+          if (!siteResourceMatches(context, ingress) || ingress.metadata.resourceVersion !== form.ingress.metadata.resourceVersion) throw new Error('域名已被其他操作修改，请刷新重试')
           ingress = setAutoHttps(ingress, form.autoHttps)
         } else ingress = domainIngress(context, { ...form, host }, `site-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
         if (form.autoHttps && host.startsWith('*.')) {

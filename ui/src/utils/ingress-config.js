@@ -1,4 +1,19 @@
-export const INGRESS_BACKENDS = 'w7.cc/ingress-backends'
+export const INGRESS_BACKENDS = 'addon.w7panel.com/ingress-backends'
+export const SSL_REDIRECT = 'addon.w7panel.com/ssl-redirect'
+
+// Keep an explicit new value, even when it disables a previous setting.
+export function ingressAnnotations(source) {
+  const annotations = { ...source }
+  for (const name of ['ingress-backends', 'ssl-redirect']) {
+    const current = 'addon.w7panel.com/' + name
+    for (const prefix of ['w7panel.com/', 'w7.cc/']) {
+      const old = prefix + name
+      if (annotations[old] != null) annotations[current] ??= annotations[old]
+      delete annotations[old]
+    }
+  }
+  return annotations
+}
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const serviceName = value => typeof value === 'string' && value.length <= 63 && /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(value)
@@ -23,7 +38,8 @@ export function ingressBackendPatch(ingress, sourceServices, target) {
   }
   if (!matched) return null
   let backends = {}
-  const raw = ingress.metadata.annotations?.[INGRESS_BACKENDS]
+  const annotations = ingressAnnotations(ingress.metadata.annotations)
+  const raw = annotations[INGRESS_BACKENDS]
   if (raw) {
     try { backends = JSON.parse(raw) } catch { throw new Error('Ingress 转发保留标记不是有效的 JSON，请检查后重试') }
     if (!isObject(backends) || !Object.entries(backends).every(([source, backend]) => serviceName(source) && validBackend(backend))) {
@@ -35,6 +51,7 @@ export function ingressBackendPatch(ingress, sourceServices, target) {
     if (!serviceName(source)) throw new Error('Ingress 转发来源的 Service 名称不正确')
     backends[source] = target
   }
-  patch.push({ op: 'add', path: '/metadata/annotations', value: { ...ingress.metadata.annotations, [INGRESS_BACKENDS]: JSON.stringify(backends) } })
+  annotations[INGRESS_BACKENDS] = JSON.stringify(backends)
+  patch.push({ op: 'add', path: '/metadata/annotations', value: annotations })
   return patch
 }

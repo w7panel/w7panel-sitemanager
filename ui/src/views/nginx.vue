@@ -17,7 +17,7 @@
     <section v-if="gatewayEnabled || gatewayEditing" class="page-card editor-card">
       <header class="card-header">
         <h1>Nginx 配置</h1>
-        <p>应用时自动校验 Nginx 语法，失败会恢复配置。升级应用不改变已保存配置。<template v-if="latestNginxConfig !== null">可<button type="button" class="template-link" @click="latestDialogVisible = true">点击查看最新模板</button>获取最新配置内容。</template></p>
+        <p>应用时自动校验 Nginx 语法，失败会恢复配置。升级应用不改变已保存配置。<template v-if="latestNginxConfig !== null"><span v-if="latestTemplateDiffers">最新模板与已应用的配置有差异。</span>可<button type="button" class="template-link" @click="latestDialogVisible = true">点击查看最新模板</button>获取最新配置内容。</template></p>
         <p v-if="gatewayEditing" class="gateway-editing-help" role="status">{{ gatewayConfigExists ? '已读取保存的站点配置，请确认或修改后点击“保存配置并开启”。' : '已生成常用配置，请根据应用目录、端口等补充后点击“保存配置并开启”。' }}保存并校验通过后才会开启网关。</p>
       </header>
       <div :inert="gatewayBusy || saveLoading ? '' : null"><Editor v-model:content="nginxConfig" /></div>
@@ -41,9 +41,10 @@
 <script>
 import Editor from '@/components/Editor.vue'
 import panelAxios from '@/utils/panel'
+import { readSiteTool } from '@/utils/site-application'
 import { ElMessageBox } from 'element-plus'
 import { GatewayController, GATEWAY_CONTAINERS } from '@/utils/gateway-config'
-import { latestNginxTemplateCommand, requireNginxConfigFileCommand, saveNginxConfigCommand, checkNginxValidation } from '@/utils/nginx-config'
+import { normalizeNginxConfig, latestNginxTemplateCommand, requireNginxConfigFileCommand, saveNginxConfigCommand, checkNginxValidation } from '@/utils/nginx-config'
 
 
 export default {
@@ -72,7 +73,13 @@ export default {
       gatewayValidationFailed: false
     }
   },
+  computed: {
+    latestTemplateDiffers() {
+      return this.latestNginxConfig !== null && normalizeNginxConfig(this.latestNginxConfig) !== normalizeNginxConfig(this.appliedNginxConfig)
+    }
+  },
   async created() {
+    if (this.context.gatewayError) { this.loading = false; this.gatewayEnabled = false; this.gatewayError = this.context.gatewayError; return }
     if (!this.context.gatewayAvailable) { this.loading = false; this.gatewayEnabled = false; this.gatewayError = '当前应用未提供网关配置能力'; return }
     await this.initializeGateway()
     if (this.gatewayEnabled) await this.loadNginxConfig()
@@ -122,14 +129,14 @@ export default {
       try {
         const name = this.getNginxDeploymentName()
         if (!name) return
-        const tool = (await panelAxios.get(`/apis/apps/v1/namespaces/default/deployments/${encodeURIComponent(name)}`)).data
+        const tool = await readSiteTool(panelAxios, this.context)
         this.gatewayEnabled = !/(^|\/)pause(?::|@|$)/.test(tool.spec?.template?.spec?.containers?.[0]?.image || '')
         if (!tool.metadata?.annotations?.[GATEWAY_CONTAINERS]) {
           if (!this.gatewayEnabled) this.gatewayError = '当前版本暂不支持开启网关，请先升级 tradition-tool Chart。'
           return
         }
         this.gatewayController = new GatewayController(panelAxios, {
-          group: this.getAppgroupName(), toolName: name,
+          ...this.context, group: this.getAppgroupName(), toolName: name,
           onPhase: phase => { this.gatewayPhase = phase }
         })
         const state = await this.gatewayController.load()
@@ -196,26 +203,23 @@ export default {
       } finally { this.gatewayBusy = false; this.gatewayPhase = '' }
     },
     getAppgroupName() {
-      return window.$wujie?.props?.group || window.$wujie?.props?.appgroup || ''
+      return this.context.group
     },
     getNginxDeploymentName() {
-      return window.$wujie?.props?.app_name || window.$wujie?.props?.microappName || ''
+      return this.context.toolName
     },
     async getNginxConfigFileName() {
-      const appgroup = this.getAppgroupName()
-      if (!appgroup) throw new Error('未获取到 AppGroup 名称')
-
-      if (!/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(appgroup)) throw new Error('AppGroup 名称不合法')
-      return `${appgroup}.conf`
+      if (!this.context.release) throw new Error('未获取到 Helm 发布名')
+      return `${this.context.release}.conf`
+    },
+    execTool(containerName, podName, command) {
+      return panelAxios.exec(containerName, podName, command, this.context.toolNamespace)
     },
     async getNginxContainer() {
       const deploymentName = this.getNginxDeploymentName()
       if (!deploymentName) throw new Error('未获取到 Nginx Deployment 名称')
 
-      const deploymentResponse = await panelAxios.get(
-        `/apis/apps/v1/namespaces/default/deployments/${deploymentName}`
-      )
-      const deployment = deploymentResponse.data
+      const deployment = await readSiteTool(panelAxios, this.context)
       const containerName = deployment?.spec?.template?.spec?.containers?.[0]?.name
       if (!containerName) throw new Error('未获取到 Nginx 容器名称')
 
@@ -226,7 +230,7 @@ export default {
       if (!labelSelector) throw new Error('未获取到 Nginx Pod 选择器')
 
       for (let attempt = 0; attempt < 10; attempt += 1) {
-        const podResponse = await panelAxios.get('/api/v1/namespaces/default/pods', {
+        const podResponse = await panelAxios.get(`/api/v1/namespaces/${encodeURIComponent(this.context.toolNamespace)}/pods`, {
           params: { labelSelector }
         })
         // Exec only needs a running container; a failed readiness probe must not block repair.
@@ -246,7 +250,7 @@ export default {
       this.latestNginxConfig = null
       this.latestTemplateError = ''
       try {
-        const response = await panelAxios.exec(containerName, podName, latestNginxTemplateCommand(configFileName))
+        const response = await this.execTool(containerName, podName, latestNginxTemplateCommand(configFileName))
         const content = String(response.data ?? '')
         // Older charts do not publish a template. Valid generated templates are nonempty.
         this.latestNginxConfig = content.length ? content : null
@@ -275,7 +279,7 @@ export default {
         let lastError
         for (let attempt = 0; attempt < 3; attempt += 1) {
           try {
-            const response = await panelAxios.exec(
+            const response = await this.execTool(
               containerName,
               podName,
               `${requireNginxConfigFileCommand(configFileName)}\ncat "$CONF_FILE"`
@@ -319,7 +323,7 @@ export default {
           this.getNginxContainer(),
           this.getNginxConfigFileName()
         ])
-        const response = await panelAxios.exec(
+        const response = await this.execTool(
           containerName,
           podName,
           saveNginxConfigCommand(content, configFileName)
@@ -336,7 +340,7 @@ export default {
     },
     reload() {
       return panelAxios.patch(
-        '/apis/apps/v1/namespaces/default/deployments/' + this.getNginxDeploymentName(),
+        `/apis/apps/v1/namespaces/${encodeURIComponent(this.context.toolNamespace)}/deployments/${encodeURIComponent(this.getNginxDeploymentName())}`,
         {
           spec: {
             template: {

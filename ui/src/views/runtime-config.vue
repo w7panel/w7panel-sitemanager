@@ -3,7 +3,7 @@
     <el-alert v-if="loadError || saveError" :title="loadError || saveError" type="error" :closable="false" show-icon><el-button @click="deployment ? refreshApplication() : loadApplication()">重试</el-button></el-alert>
     <template v-if="deployment && !loadError">
       <el-form label-width="116px" class="site-form" @submit.prevent>
-        <el-form-item label="域名" required><DomainConfig @refresh="$emit('refresh')" ref="domains" :context="context" :locked="runtimeBusy" :inert="runtimeBusy ? '' : null" /></el-form-item>
+        <el-form-item label="域名"><DomainConfig @refresh="$emit('refresh')" ref="domains" :context="context" :locked="runtimeBusy" :inert="runtimeBusy ? '' : null" /></el-form-item>
         <el-form-item label="目录">
           <div class="site-directory" aria-label="站点目录">{{ context.directory?.path || '无法确定站点目录' }}</div>
           <p v-if="context.directoryError" class="field-help">{{ context.directoryError }}</p>
@@ -61,18 +61,13 @@
 <script>
 import { ElMessageBox } from 'element-plus'
 import panelAxios from '@/utils/panel'
+import { loadSiteApplication, readSiteService, resourcePaths } from '@/utils/site-application'
 import DomainConfig from '@/components/site/DomainConfig.vue'
-import { startupDraft, resolveStartup, portRows, runtimePortDraft, buildRuntimePlan, deploymentPatch, serviceBody, servicePatch } from '@/utils/runtime-config'
+import { groupLabels, loadImageMetadata, startupDraft, resolveStartup, portRows, runtimePortDraft, buildRuntimePlan, deploymentPatch, serviceBody, servicePatch } from '@/utils/runtime-config'
 import { RESTART_ID, RESTART_PATCH_OPTIONS, restartBlockReason, restartPatch, waitForRestart } from '@/utils/site-restart'
 
-const IMAGE_TEMPLATE = 'w7.cc/image_template'
-const IMAGE_VERSIONS = 'w7.cc/image_version'
 const ROOTFS_ANNOTATION = 'sysbox/rootfs-rw-layer'
-const APPGROUP_API = '/apis/w7panel.w7.com/v1alpha1/namespaces/default/appgroups'
-const DEPLOYMENT_API = '/apis/apps/v1/namespaces/default/deployments'
-const SERVICE_API = '/api/v1/namespaces/default/services'
 const PATCH_OPTIONS = { headers: { 'Content-Type': 'application/json-patch+json' } }
-const JOB_API = '/apis/batch/v1/namespaces/default/jobs'
 const CLEANUP_MOUNT_PATH = '/www/server'
 const CLEANUP_IMAGE = 'busybox:1.37.0'
 
@@ -90,6 +85,8 @@ export default {
       appGroup: null,
       deployment: null,
       workloadName: '',
+      release: '',
+      paths: null,
       imageTemplate: '',
       versions: [],
       selectedVersion: '',
@@ -156,7 +153,7 @@ export default {
       } catch { return }
       finally { this.restartConfirming = false }
       this.restarting = true; this.restartError = ''; this.restartStatus = '正在检查已保存的应用配置'
-      const url = `${DEPLOYMENT_API}/${encodeURIComponent(this.workloadName)}`
+      const url = `${this.paths.deployments}/${encodeURIComponent(this.workloadName)}`
       const operation = { uid: this.deployment.metadata.uid, id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`, startedAt: new Date().toISOString() }
       let submitted = false
       try {
@@ -200,7 +197,7 @@ export default {
     async checkRestart() {
       if (this.runtimeBusy || !this.restartOperation) return
       this.restarting = true; this.restartError = ''
-      try { await this.observeRestart(`${DEPLOYMENT_API}/${encodeURIComponent(this.workloadName)}`, this.restartOperation) }
+      try { await this.observeRestart(`${this.paths.deployments}/${encodeURIComponent(this.workloadName)}`, this.restartOperation) }
       catch (error) { this.handleRestartError(error, true) }
       finally { this.restarting = false }
     },
@@ -216,13 +213,7 @@ export default {
       }
     },
     appGroupName() {
-      return window.$wujie?.props?.group || window.$wujie?.props?.appgroup || ''
-    },
-    findWorkloadName(appGroup) {
-      const appGroupName = appGroup?.metadata?.name || this.appGroupName()
-      return (appGroup?.status?.items || []).find(item =>
-        item?.kind === 'Deployment' && item?.name === appGroupName
-      )?.name || ''
+      return this.context.group
     },
     currentVersionFromImage(image) {
       const markerIndex = this.imageTemplate.indexOf('{version}')
@@ -235,34 +226,20 @@ export default {
     async loadApplication({ afterSave = false } = {}) {
       this.loading = true
       this.loadError = ''
-      const appGroupName = this.appGroupName()
-      if (!appGroupName) {
-        this.loadError = '未获取到 AppGroup 名称'
-        this.loading = false
-        return
-      }
       try {
-        const appGroupResponse = await panelAxios.get(`${APPGROUP_API}/${encodeURIComponent(appGroupName)}`)
-        this.appGroup = appGroupResponse.data
-        this.workloadName = this.findWorkloadName(this.appGroup)
-        if (!this.workloadName) {
-          throw new Error(`AppGroup 中未找到同名 Deployment：${appGroupName}`)
-        }
-
-        const annotations = this.appGroup?.metadata?.annotations || {}
-        this.imageTemplate = String(annotations[IMAGE_TEMPLATE] || '').trim()
-        this.versions = String(annotations[IMAGE_VERSIONS] || '')
-          .split(/[|,\s]+/).map(item => item.trim()).filter(Boolean)
-        const deploymentResponse = await panelAxios.get(
-          `${DEPLOYMENT_API}/${encodeURIComponent(this.workloadName)}`
-        )
-        this.deployment = deploymentResponse.data
-        try {
-          this.service = (await panelAxios.get(`${SERVICE_API}/${encodeURIComponent(this.workloadName)}`)).data
-        } catch (error) {
-          if (error?.response?.status !== 404) throw error
-          this.service = null
-        }
+        const current = await loadSiteApplication(panelAxios, this.context)
+        this.appGroup = current.appGroup
+        this.workloadName = current.workloadName
+        this.release = current.release
+        this.paths = resourcePaths(current.namespace)
+        this.deployment = current.application
+        const [image, service] = await Promise.all([
+          loadImageMetadata(panelAxios, current, this.applicationContainer()?.name),
+          readSiteService(panelAxios, current)
+        ])
+        this.imageTemplate = String(image.template || '').trim()
+        this.versions = String(image.versions || '').split(/[|,\s]+/).map(item => item.trim()).filter(Boolean)
+        this.service = service
         this.resetDraft()
         this.saveError = ''
         this.restartError = ''
@@ -275,9 +252,12 @@ export default {
         this.loading = false
       }
     },
-    resetDraft() {
+    applicationContainer() {
       const containers = this.deployment?.spec?.template?.spec?.containers || []
-      const container = containers.find(item => item.name === this.context.directory?.containerName) || containers[0]
+      return containers.find(item => item.name === this.context.directory?.containerName) || containers[0]
+    },
+    resetDraft() {
+      const container = this.applicationContainer()
       this.containerName = container?.name || ''
       if (!container) return
       this.currentImage = container.image || ''
@@ -305,7 +285,7 @@ export default {
         annotations[ROOTFS_ANNOTATION] = JSON.stringify(entries.map(entry => ({
           ...entry,
           path: entry.name === this.containerName
-            ? `www/${this.appGroupName()}/server/system/${version}`
+            ? `www/${this.release}/server/system/${version}`
             : entry.path
         })))
       } catch {
@@ -336,7 +316,7 @@ export default {
       const deadline = Date.now() + 15 * 60 * 1000
       while (Date.now() < deadline) {
         const response = await panelAxios.get(
-          `${DEPLOYMENT_API}/${encodeURIComponent(this.workloadName)}`
+          `${this.paths.deployments}/${encodeURIComponent(this.workloadName)}`
         )
         const deployment = response.data
         const status = deployment?.status || {}
@@ -363,7 +343,7 @@ export default {
     },
     async waitForCleanupJob(jobName) {
       while (true) {
-        const response = await panelAxios.get(`${JOB_API}/${encodeURIComponent(jobName)}`)
+        const response = await panelAxios.get(`${this.paths.jobs}/${encodeURIComponent(jobName)}`)
         const status = response.data?.status || {}
         if ((status.succeeded || 0) > 0) return
         const failed = (status.conditions || []).find(condition =>
@@ -375,7 +355,7 @@ export default {
     },
     async cleanupOldRootfs(oldEntries, newAnnotations, deployment) {
       const newPaths = new Set(this.rootfsPaths(newAnnotations))
-      const prefix = `www/${this.appGroupName()}/server/system/`
+      const prefix = `www/${this.release}/server/system/`
       const staleEntries = oldEntries.filter(entry =>
         entry.name === this.containerName && !newPaths.has(entry.path)
         && entry.volumeName && entry.path.startsWith(prefix)
@@ -432,27 +412,29 @@ export default {
         }
       })
 
-      const response = await panelAxios.post(JOB_API, {
+      // Like ZPK lifecycle hooks, cleanup must not queue behind the running site.
+      // A delayed cleanup could otherwise run after a switch back to the old version.
+      const labels = {
+        ...groupLabels(this.appGroupName()),
+        app: this.workloadName,
+        'w7panel.com/job-source': 'appgroup',
+        'w7.cc/rootfs-cleanup': 'true'
+      }
+      const scheduling = { 'w7panel.com/skip-appgroup-scheduling': 'true' }
+      const response = await panelAxios.post(this.paths.jobs, {
         apiVersion: 'batch/v1',
         kind: 'Job',
         metadata: {
           generateName: this.cleanupJobGenerateName(),
-          labels: {
-            'w7.cc/group-name': this.appGroupName(),
-            'w7.cc/rootfs-cleanup': 'true'
-          }
+          labels,
+          annotations: { ...scheduling, 'w7panel.com/title': '清理旧版本系统盘目录' }
         },
         spec: {
           backoffLimit: 0,
           activeDeadlineSeconds: 300,
           ttlSecondsAfterFinished: 300,
           template: {
-            metadata: {
-              labels: {
-                'w7.cc/group-name': this.appGroupName(),
-                'w7.cc/rootfs-cleanup': 'true'
-              }
-            },
+            metadata: { labels, annotations: scheduling },
             spec: cleanupPodSpec
           }
         }
@@ -460,13 +442,6 @@ export default {
       const jobName = response.data?.metadata?.name
       if (!jobName) throw new Error('旧版本目录清理 Job 创建成功，但未返回 Job 名称')
       await this.waitForCleanupJob(jobName)
-    },
-    applicationName() {
-      return String(this.deployment?.metadata?.labels?.['w7.cc/identifie']
-        || this.appGroup?.spec?.identifie
-        || this.appGroup?.metadata?.labels?.['w7.cc/identifie']
-        || this.workloadName)
-        .replace(/[^A-Za-z0-9._-]+/g, '-')
     },
     async saveRuntime() {
       if (this.runtimeBusy || this.restartOperation || this.$refs.domains?.busy || !this.deployment || this.loadError || this.saveError) return
@@ -483,7 +458,7 @@ export default {
           version: this.selectedVersion
         })
         if (!plan.changes.length) { this.$message.info('配置没有变化'); return }
-        if (plan.serviceChanged || plan.portsChanged) body = serviceBody(this.deployment, this.service, plan, this.appGroupName())
+        if (plan.serviceChanged || plan.portsChanged) body = serviceBody(this.deployment, this.service, plan, this.appGroupName(), this.release, this.context.ownerNamespace)
       } catch (error) { this.$message.error(error.message); return }
       this.saveConfirming = true
       try {
@@ -500,11 +475,13 @@ export default {
       let serviceApplied = false
       const versionChanged = this.versionChanged
       try {
-        const latest = (await panelAxios.get(`${DEPLOYMENT_API}/${encodeURIComponent(this.workloadName)}`)).data
+        const latest = (await panelAxios.get(`${this.paths.deployments}/${encodeURIComponent(this.workloadName)}`)).data
         if (latest.metadata.resourceVersion !== this.deployment.metadata.resourceVersion) throw new Error('应用已被其他操作更新，请刷新配置后重试')
-        if (body && this.service) {
-          const latestService = (await panelAxios.get(`${SERVICE_API}/${encodeURIComponent(this.workloadName)}`)).data
-          if (latestService.metadata.resourceVersion !== this.service.metadata.resourceVersion) throw new Error('Service 已被其他操作更新，请刷新配置后重试')
+        if (body) {
+          const latestService = await readSiteService(panelAxios, this.context, latest)
+          if (!!latestService !== !!this.service || latestService?.metadata.resourceVersion !== this.service?.metadata.resourceVersion) {
+            throw new Error('Service 已被其他操作更新，请刷新配置后重试')
+          }
         }
         const oldAnnotations = { ...(this.deployment.spec.template.metadata?.annotations || {}) }
         const oldRootfsEntries = this.rootfsEntries(oldAnnotations)
@@ -517,14 +494,14 @@ export default {
         }
         this.savingPhase = '更新应用容器和配置保留标记'
         this.deployment = (await panelAxios.patch(
-          `${DEPLOYMENT_API}/${encodeURIComponent(this.workloadName)}`,
+          `${this.paths.deployments}/${encodeURIComponent(this.workloadName)}`,
           deploymentPatch(this.deployment, plan, annotations), PATCH_OPTIONS
         )).data
         deploymentApplied = true
         if (body) {
           this.savingPhase = '更新端口访问配置'
-          if (this.service) await panelAxios.patch(`${SERVICE_API}/${encodeURIComponent(this.workloadName)}`, servicePatch(this.service, body), PATCH_OPTIONS)
-          else await panelAxios.post(SERVICE_API, body)
+          if (this.service) await panelAxios.patch(`${this.paths.services}/${encodeURIComponent(this.workloadName)}`, servicePatch(this.service, body), PATCH_OPTIONS)
+          else await panelAxios.post(this.paths.services, body)
           serviceApplied = true
         }
         this.savingPhase = '等待应用启动就绪'

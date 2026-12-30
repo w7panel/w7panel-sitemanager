@@ -5,7 +5,7 @@ export const SITE_FILES_MENU_DO = '__panel_site_files__'
 // Operates on a supplied MicroApp snapshot; never contacts or updates a cluster.
 export function siteMenuPatch(microapp) {
   if (!microapp?.metadata?.resourceVersion || !Array.isArray(microapp.spec?.bindings)) throw new Error('请提供包含 resourceVersion 和 spec.bindings 的 MicroApp JSON')
-  if (!['w7-traditiontool', 'w7-phptool'].includes(microapp.metadata.labels?.['w7.cc/identifie'])) throw new Error('仅支持站点工具 MicroApp')
+  if (!['w7-traditiontool', 'w7-phptool'].includes(microapp.metadata.labels?.['w7panel.com/identifie'] ?? microapp.metadata.labels?.['w7.cc/identifie'])) throw new Error('仅支持站点工具 MicroApp')
   const obsoleteTitles = new Set(['网关配置', '终端', '日志', '重启'])
   const bindings = microapp.spec.bindings.map(binding => {
     if (!Array.isArray(binding.menu) || !binding.menu.some(menu => ['站点配置', '基础配置', '网关配置'].includes(menu.title) || ['#/', '#/version', '#/nginx', '#/site/basic'].includes(menu.do))) return binding

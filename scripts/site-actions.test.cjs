@@ -46,7 +46,7 @@ function alias(host = 'old.example.com', auto = false) {
 function domains({ ingress = alias(), others = [], whiteList = [], profiles = [], write = 'ok', readAfterFailure = true, gateway = false, gatewayFailure = '', sourceWrite = 'ok' } = {}) {
   let current = copy(ingress), writes = 0, sourceFailure = sourceWrite
   const resources = new Map(ingress ? [[ingress.metadata.name, copy(ingress)]] : [])
-  const appGroup = { apiVersion: 'w7panel.w7.com/v1alpha1', kind: 'AppGroup', metadata: { name: 'site', namespace: 'tenant', uid: 'group-uid', resourceVersion: 'g1', annotations: { 'w7.cc/default-domain': 'https://primary.example.com:8443/original?query=keep#anchor', custom: 'keep' } } }
+  const appGroup = { apiVersion: 'w7panel.com/v1alpha1', kind: 'AppGroup', metadata: { name: 'site', namespace: 'tenant', uid: 'group-uid', resourceVersion: 'g1', annotations: { 'w7.cc/default-domain': 'https://primary.example.com:8443/original?query=keep#anchor', custom: 'keep' } } }
   const calls = [], gatewayCalls = []
   const base = '/apis/networking.k8s.io/v1/namespaces/tenant/ingresses'
   const context = { group: 'site', namespace: 'tenant', hostname: 'primary.example.com', gatewayEnabled: gateway,
@@ -106,7 +106,7 @@ test('renaming a custom domain preserves its route, labels and annotations, and 
 })
 
 test('complex/manual-certificate routes keep their existing configuration when edited', async () => {
-  for (const original of [(() => { const value = alias(); value.spec.rules[0].http.paths.push({ path: '/api' }); return value })(),
+  for (const original of [(() => { const value = alias(); value.spec.rules[0].http.paths.push({ path: '/api', backend: { service: { name: 'site' } } }); return value })(),
     (() => { const value = alias(); value.spec.tls = [{ hosts: ['old.example.com'], secretName: 'manual' }]; return value })()]) {
     const state = domains({ ingress: original })
     assert.equal(state.canEditDomain(state.context, original, original.spec.rules[0].host), true)
@@ -124,7 +124,7 @@ test('multi-rule ingress editing changes the selected domain without replacing o
   const original = alias('unrelated.example.com')
   original.spec.defaultBackend = { service: { name: 'fallback', port: { number: 9090 } } }
   const target = copy(original.spec.rules[0]); target.host = 'old.example.com'
-  target.http.paths.push({ path: '/api', pathType: 'Prefix', backend: { service: { name: 'api', port: { number: 8081 } } } })
+  target.http.paths.push({ path: '/api', pathType: 'Prefix', backend: { service: { name: 'site-tool', port: { number: 8081 } } } })
   original.spec.rules.push(target)
   original.spec.tls = [{ hosts: ['unrelated.example.com'], secretName: 'unrelated-tls' }, { hosts: ['old.example.com', 'shared.example.com'], secretName: 'manual' }]
   const state = domains({ ingress: original })
@@ -142,14 +142,24 @@ test('a domain cannot edit another site or a replaced resource through its inlin
     value => { value.metadata.namespace = 'other' },
     value => { value.metadata.annotations['w7.cc/site-domain'] = 'other' },
     value => { value.spec.rules[0].http.paths[0].backend.service.name = 'another-site' },
+    value => { value.spec.rules[0].http.paths.push({ path: '/other', backend: { service: { name: 'other' } } }) },
     value => { delete value.metadata.uid },
   ]) {
     const original = alias(); changed(original)
     const state = domains({ ingress: original })
     assert.equal(state.canEditDomain(state.context, original, 'old.example.com'), false)
     await assert.rejects(state.renameSiteDomain(state.context, original, 'new.example.com'), /当前站点|刷新/)
+    await assert.rejects(state.removeSiteDomain(state.context, original, 'old.example.com'), /不属于本站点/)
     assert.equal(state.calls.length, 0)
   }
+})
+
+test('a domain rename checks the live template before writing Nginx or requesting DNS grants', async () => {
+  const state = domains({ gateway: true })
+  state.context.appGroup.spec = { network: { domainTemplate: 'site-*.example.com' } }
+  await assert.rejects(state.renameSiteDomain(state.context, alias(), 'other.example.com'), /应用组模板/)
+  assert.equal(state.calls.length, 0)
+  assert.equal(state.gatewayCalls.length, 0)
 })
 
 test('automatic multi-domain certificates retain unrelated TLS and replace only the changed certificate Secret', async () => {
@@ -303,7 +313,7 @@ function derivedDomains({ auto = false, pathRoute = false, patchMode = 'ok', syn
   child.metadata.name = pathRoute ? 'root-path-fixed' : 'root-fixed'
   child.metadata.labels = { 'w7.cc/ingress-rootname': 'root', 'w7.cc/hide': 'true', ...(pathRoute ? { parents: 'root-fixed' } : {}) }
   let currentRoot = copy(root), currentChild = copy(child), wait = syncing, rootWrites = 0
-  const group = { apiVersion: 'w7panel.w7.com/v1alpha1', kind: 'AppGroup', metadata: { name: 'site', uid: 'group-uid', resourceVersion: 'g1', annotations: { 'w7.cc/default-domain': 'https://primary.example.com:8443/path?keep=1' } } }
+  const group = { apiVersion: 'w7panel.com/v1alpha1', kind: 'AppGroup', metadata: { name: 'site', uid: 'group-uid', resourceVersion: 'g1', annotations: { 'w7.cc/default-domain': 'https://primary.example.com:8443/path?keep=1' } } }
   const context = { group: 'site', namespace: 'tenant', hostname: 'primary.example.com', appGroup: copy(group),
     gatewayEnabled: false, application: { metadata: { name: 'site' } }, tool: { metadata: { name: 'site-tool' } } }
   const base = '/apis/networking.k8s.io/v1/namespaces/tenant/ingresses', calls = []
@@ -449,12 +459,17 @@ test('a rejected generated-domain parent patch can be confirmed absent without a
 test('an isolated domain drops copied child-tree configuration and Ingress ownership while retaining application metadata', async () => {
   const original = sharedAutomaticIngress()
   original.metadata.annotations['w7.cc/child-hosts'] = JSON.stringify([{ name: 'unrelated-child', host: 'keep.example.com' }])
+  original.metadata.annotations['w7.cc/ssl-redirect'] = 'false'
+  original.metadata.annotations['w7.cc/ingress-backends'] = '{}'
   original.metadata.labels = { parents: 'source-parent', parentsPath: 'path-hash', 'w7.cc/hide': 'true', custom: 'keep' }
   original.metadata.ownerReferences = [{ apiVersion: 'networking.k8s.io/v1', kind: 'Ingress', name: 'old-owner', uid: 'old-owner-uid' }]
   original.spec.defaultBackend = { service: { name: 'fallback', port: { number: 90 } } }
   const state = domains({ ingress: original, profiles: [{ id: 'new-profile', zone: 'new.example.com' }] })
   const result = await state.renameSiteDomain(state.context, original, '*.new.example.com', 'new-profile')
-  assert.deepEqual(copy(result.ingress.metadata.labels), { custom: 'keep' })
+  assert.deepEqual(copy(result.ingress.metadata.labels), { custom: 'keep', 'w7panel.com/group-name': 'site', 'w7.cc/group-name': 'site' })
+  assert.equal(result.ingress.metadata.annotations['addon.w7panel.com/ssl-redirect'], 'false')
+  assert.equal(result.ingress.metadata.annotations['addon.w7panel.com/ingress-backends'], '{}')
+  assert.equal(result.ingress.metadata.annotations['w7.cc/ssl-redirect'], undefined)
   assert.equal(result.ingress.metadata.annotations['w7.cc/child-hosts'], undefined)
   assert(!result.ingress.metadata.ownerReferences.some(owner => owner.kind === 'Ingress'))
   assert(result.ingress.metadata.ownerReferences.some(owner => owner.uid === state.context.appGroup.metadata.uid))
@@ -601,7 +616,7 @@ function runtime({ fail = '', confirm = true } = {}) {
   } } } })
   const component = load('views/runtime-config.vue').default
   const drafts = { form: { host: 'draft.example.com' }, editDraft: null, busy: false, hasDraft() { return !!this.form } }
-  const ctx = { ...component.data(), deployment: copy(current), context: {}, workloadName: 'site', loading: false,
+  const ctx = { ...component.data(), deployment: copy(current), context: {}, paths: load('utils/site-application.js').resourcePaths('tenant'), workloadName: 'site', loading: false,
     startup: { text: 'unsaved command', mode: 'custom' }, ports: [{ containerPort: '9000' }], selectedVersion: '24', initialDraft: 'saved',
     $refs: { domains: drafts }, $message: Object.fromEntries(['success', 'error', 'info'].map(level => [level, message => messages.push({ level, message })])) }
   for (const [name, fn] of Object.entries(component.methods)) ctx[name] = fn.bind(ctx)
@@ -614,6 +629,7 @@ test('restart patches only the main Pod template annotations and preserves every
   const state = runtime(), before = copy(state.current()), draft = state.ctx.runtimeDraft, domainDraft = state.ctx.$refs.domains.form
   await state.ctx.restartApplication()
   const patch = state.calls.find(call => call.method === 'PATCH').patch
+  assert.ok(state.calls.every(call => call.url === '/apis/apps/v1/namespaces/tenant/deployments/site'))
   assert.deepEqual(patch.filter(item => item.op === 'test').map(item => item.path), ['/metadata/uid', '/metadata/resourceVersion'])
   assert.deepEqual(patch.filter(item => item.op === 'add').map(item => item.path), ['/spec/template/metadata/annotations'])
   assert.deepEqual(state.current().spec.template.spec, before.spec.template.spec)
@@ -743,25 +759,32 @@ test('loading site context reads a domain changed in the panel and keeps release
     containers: [{ name: 'web', volumeMounts: [{ name: 'site-storage', subPath: 'www/site/wwwroot', mountPath: '/www/wwwroot' }] }],
     volumes: [{ name: 'site-storage', persistentVolumeClaim: { claimName: 'shared' } }]
   } } } }
-  const group = { metadata: { name: 'site', annotations: { 'w7.cc/default-domain': 'https://old.example.com' } }, status: { items: [{ kind: 'Deployment', name: 'site' }] } }
+  const group = { metadata: { name: 'site', labels: { 'w7panel.com/namespace': 'tenant' }, annotations: { 'w7panel.com/default-domain': 'https://old.example.com' } },
+    status: { network: { defaultDomain: 'https://new.example.com', domains: [] }, runtime: { items: [{ kind: 'Deployment', name: 'site' }] } } }
+  const routes = [alias('panel-change.example.com')]
   const api = { async get(url) {
-    if (url.includes('/appgroups/')) return { data: group }
+    if (url === '/apis/w7panel.com/v1alpha1/appgroups/site') return { data: group }
     if (url.includes('/deployments/')) return { data: app }
     if (url.includes('/services/')) throw { response: { status: 404 } }
-    if (url.endsWith('/ingresses')) return { data: { items: [alias('panel-change.example.com')] } }
+    if (url.endsWith('/ingresses')) return { data: { items: routes } }
     throw new Error('unexpected ' + url)
   } }
   const { loadSiteContext } = loader(api)('utils/site-context.js')
   const context = await loadSiteContext()
   assert.equal(context.hostname, 'panel-change.example.com')
   assert.equal(context.directory.subPath, 'www/site/wwwroot')
+  routes.length = 0
+  delete group.metadata.annotations
+  assert.equal((await loadSiteContext()).hostname, 'new.example.com')
+  delete group.status.network
+  assert.equal((await loadSiteContext()).hostname, '')
 })
 
 
 test('nginx editing uses a release-based filename without looking up the default domain', async () => {
   const load = loader({}, { '@/components/Editor.vue': { default: {} }, 'element-plus': { ElMessageBox: {} } })
   const component = load('views/nginx.vue').default
-  const filename = await component.methods.getNginxConfigFileName.call({ getAppgroupName: () => 'site-release' })
+  const filename = await component.methods.getNginxConfigFileName.call({ context: { group: 'team.site-release', release: 'site-release' } })
   assert.equal(filename, 'site-release.conf')
 })
 
@@ -832,7 +855,7 @@ test('removing a derived domain updates its parent binding and retains the other
 
 test('runtime rootfs follows the shared system directory and retains other containers', () => {
   const component = loader({}, { 'element-plus': { ElMessageBox: {} } })('views/runtime-config.vue').default
-  const ctx = { ...component.methods, appGroupName: () => 'site', containerName: 'php' }
+  const ctx = { ...component.methods, release: 'site', paths: { jobs: '/apis/batch/v1/namespaces/tenant/jobs' }, appGroupName: () => 'tenant.site', containerName: 'php' }
   const annotations = { 'sysbox/rootfs-rw-layer': JSON.stringify([
     { name: 'php', volumeName: 'site-storage', path: 'www/site/server/system/8.2' },
     { name: 'helper', volumeName: 'site-storage', path: 'helper/rootfs' }
@@ -846,7 +869,7 @@ test('rootfs cleanup deletes only the selected container old version within its 
   let job
   const api = { post: async (url, body) => { job = copy(body); return { data: { metadata: { name: 'cleanup-test' } } } } }
   const component = loader(api, { 'element-plus': { ElMessageBox: {} } })('views/runtime-config.vue').default
-  const ctx = { ...component.methods, appGroupName: () => 'site', containerName: 'php', workloadName: 'site', waitForCleanupJob: async () => {} }
+  const ctx = { ...component.methods, release: 'site', paths: { jobs: '/apis/batch/v1/namespaces/tenant/jobs' }, appGroupName: () => 'tenant.site', containerName: 'php', workloadName: 'site', waitForCleanupJob: async () => {} }
   const entry = (path, name = 'php') => ({ name, path, volumeName: 'site-storage' })
   const annotations = { 'sysbox/rootfs-rw-layer': JSON.stringify([entry('www/site/server/system/8.3')]) }
   await ctx.cleanupOldRootfs([
@@ -856,7 +879,28 @@ test('rootfs cleanup deletes only the selected container old version within its 
     entry('www/server/site/php-8.0/system')
   ], annotations, { spec: { template: { spec: { volumes: [{ name: 'site-storage', persistentVolumeClaim: { claimName: 'site-pvc' } }] } } } })
   assert(job)
+  for (const meta of [job.metadata, job.spec.template.metadata]) {
+    assert.equal(meta.labels['w7panel.com/group-name'], 'tenant.site')
+    assert.equal(meta.labels['w7panel.com/job-source'], 'appgroup')
+    assert.equal(meta.labels.app, 'site')
+    assert.equal(meta.annotations['w7panel.com/skip-appgroup-scheduling'], 'true')
+    assert.equal(meta.annotations['w7panel.com/group-name'], undefined)
+  }
   const command = job.spec.template.spec.containers[0].args[0]
   assert.equal(command, "set -eu\nrm -rf -- '/www/server/www/site/server/system/8.2'")
   assert.equal(job.spec.template.spec.volumes[0].persistentVolumeClaim.claimName, 'site-pvc')
+})
+
+test('same-backend routes with foreign labels or an obsolete AppGroup UID cannot be edited or deleted', async () => {
+  for (const metadata of [
+    { labels: { 'w7panel.com/group-name': 'another' } },
+    { ownerReferences: [{ kind: 'AppGroup', name: 'site', uid: 'deleted-group' }] }
+  ]) {
+    const route = alias()
+    Object.assign(route.metadata, metadata)
+    const state = domains({ ingress: route })
+    assert.equal(state.canEditDomain(state.context, route, 'old.example.com'), false)
+    await assert.rejects(state.removeSiteDomain(state.context, route, 'old.example.com'), /不属于本站点/)
+    assert.equal(state.calls.length, 0)
+  }
 })
