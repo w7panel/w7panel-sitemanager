@@ -28,6 +28,7 @@ export function resolveStartup(draft) {
   return { command: [...draft.shellCommand], args: [draft.text] }
 }
 
+export const ROOTFS_ANNOTATION = 'sysrunc.io/rootfs-rw-layer'
 export const RUNTIME_CONFIG = 'addon.w7panel.com/tradition-runtime-config'
 const previousRuntimeKeys = ['w7panel.com/tradition-runtime-config', 'w7.cc/tradition-runtime-config']
 

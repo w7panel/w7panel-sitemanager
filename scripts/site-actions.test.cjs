@@ -853,16 +853,33 @@ test('removing a derived domain updates its parent binding and retains the other
 })
 
 
+test('environment skips the image build only when the Pod has a non-empty rootfs annotation', () => {
+  const component = loader({}, {
+    '@/components/environment/Extensions.vue': {},
+    '@/components/environment/DisableFunctions.vue': {},
+    '@/components/Editor.vue': {}
+  })('views/environment.vue').default
+  const ctx = { ...component.methods }
+  const layer = { name: 'php', volumeName: 'site-storage', path: 'www/site/server/system/8.2' }
+  for (const [value, expected] of [[JSON.stringify([layer]), true], [' ', false], [undefined, false]]) {
+    const annotations = { 'sysrunc.io/rootfs-rw-layer': value }
+    ctx.getYamlInfo({ spec: { template: { metadata: { annotations }, spec: { containers: [{ name: 'php', image: 'php:8.2' }] } } } })
+    assert.equal(ctx.skipImageBuild, expected)
+  }
+})
+
 test('runtime rootfs follows the shared system directory and retains other containers', () => {
   const component = loader({}, { 'element-plus': { ElMessageBox: {} } })('views/runtime-config.vue').default
   const ctx = { ...component.methods, release: 'site', paths: { jobs: '/apis/batch/v1/namespaces/tenant/jobs' }, appGroupName: () => 'tenant.site', containerName: 'php' }
-  const annotations = { 'sysbox/rootfs-rw-layer': JSON.stringify([
+  const annotations = { 'sysrunc.io/rootfs-rw-layer': JSON.stringify([
     { name: 'php', volumeName: 'site-storage', path: 'www/site/server/system/8.2' },
     { name: 'helper', volumeName: 'site-storage', path: 'helper/rootfs' }
   ]) }
-  const entries = JSON.parse(ctx.updateRootfsPath(annotations, '8.3')['sysbox/rootfs-rw-layer'])
-  assert.equal(entries[0].path, 'www/site/server/system/8.3')
-  assert.equal(entries[1].path, 'helper/rootfs')
+  const entries = JSON.parse(ctx.updateRootfsPath(annotations, '8.3')['sysrunc.io/rootfs-rw-layer'])
+  assert.deepEqual(entries, [
+    { name: 'php', volumeName: 'site-storage', path: 'www/site/server/system/8.3' },
+    { name: 'helper', volumeName: 'site-storage', path: 'helper/rootfs' }
+  ])
 })
 
 test('rootfs cleanup deletes only the selected container old version within its release', async () => {
@@ -871,7 +888,7 @@ test('rootfs cleanup deletes only the selected container old version within its 
   const component = loader(api, { 'element-plus': { ElMessageBox: {} } })('views/runtime-config.vue').default
   const ctx = { ...component.methods, release: 'site', paths: { jobs: '/apis/batch/v1/namespaces/tenant/jobs' }, appGroupName: () => 'tenant.site', containerName: 'php', workloadName: 'site', waitForCleanupJob: async () => {} }
   const entry = (path, name = 'php') => ({ name, path, volumeName: 'site-storage' })
-  const annotations = { 'sysbox/rootfs-rw-layer': JSON.stringify([entry('www/site/server/system/8.3')]) }
+  const annotations = { 'sysrunc.io/rootfs-rw-layer': JSON.stringify([entry('www/site/server/system/8.3')]) }
   await ctx.cleanupOldRootfs([
     entry('www/site/server/system/8.2'), entry('www/site/server/system/8.3'),
     entry('www/another-site/server/system/8.2'), entry('www/site/server/system/8.1', 'helper'),

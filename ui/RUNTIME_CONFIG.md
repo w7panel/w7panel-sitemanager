@@ -22,6 +22,7 @@
 
 ## 保留契约
 
+- 系统盘使用 Pod 模板注解 `sysrunc.io/rootfs-rw-layer`。其值为 JSON 数组，每项包含 `name`、`volumeName` 和 `path`。切换版本时只更新所选容器的路径，环境配置页检测到该注解非空时跳过镜像构建。
 - 镜像信息优先使用工作负载和 AppGroup 的 `w7panel.com/image_*` 注解，兼容 `w7.cc/image_*`。版本列表优先使用工作负载 `addon.w7panel.com/start-params` 中的 `IMAGE_VERSION` 选项。
 - 新版 ZPK 将 `platform.tradition` 配置转换为 Chart 和启动参数。缺少镜像模板或环境语言时，按归属空间和 Release 名读取面板 Helm 记录，匹配容器名并读取镜像模板及 `tradition.site.language`。缺少版本选项时，运行配置页通过 `/panel-api/v1/zpk/config` 读取主模块的启动参数，并核对制品标识和已部署版本。补查失败仍可编辑命令和端口。
 - 运行配置标记优先读取 `addon.w7panel.com/tradition-runtime-config`，缺少时兼容 `w7panel.com/`、`w7.cc/` 的旧键。保存时统一写入新键。

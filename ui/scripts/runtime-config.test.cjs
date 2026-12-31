@@ -147,7 +147,7 @@ async function componentHarness(api) {
   const source = fs.readFileSync(componentPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1]
     .replace(/^import .*$/gm, '').replace('export default', 'return')
   const { readSiteService } = await import('data:text/javascript;base64,' + fs.readFileSync(path.join(path.dirname(sourcePath), 'site-application.js')).toString('base64'))
-  const helpers = ['startupDraft', 'resolveStartup', 'portRows', 'runtimePortDraft', 'buildRuntimePlan', 'deploymentPatch', 'serviceBody', 'servicePatch']
+  const helpers = ['ROOTFS_ANNOTATION', 'startupDraft', 'resolveStartup', 'portRows', 'runtimePortDraft', 'buildRuntimePlan', 'deploymentPatch', 'serviceBody', 'servicePatch']
   const component = new Function('DomainConfig', 'panelAxios', 'ElMessageBox', 'readSiteService', ...helpers, source)({}, api, { confirm: async () => {} }, readSiteService, ...helpers.map(key => m[key]))
   const context = { directory: null, group: 'group-app', release: 'release-app', namespace: 'default', ownerNamespace: 'default' }
   const ctx = { ...component.data(), ...component.methods, context, $refs: {}, $emit() {}, paths: { deployments: '/deployments', services: '/services' }, release: 'release-app', $message: { error() {}, info() {}, success() {} } }
@@ -220,8 +220,8 @@ test('refresh after failed Service creation retains creation intent in the marke
 test('rootfs version changes affect only the selected container', async () => {
   const ctx = await componentHarness({})
   const raw = [{ name: 'php', path: 'www/release-app/server/system/8.2' }, { name: 'sidecar', path: 'www/server/group-app/helper-1/system' }]
-  const annotations = { 'sysbox/rootfs-rw-layer': JSON.stringify(raw) }
-  const entries = JSON.parse(ctx.updateRootfsPath(annotations, '8.3')['sysbox/rootfs-rw-layer'])
+  const annotations = { 'sysrunc.io/rootfs-rw-layer': JSON.stringify(raw) }
+  const entries = JSON.parse(ctx.updateRootfsPath(annotations, '8.3')['sysrunc.io/rootfs-rw-layer'])
   assert.equal(entries[0].path, 'www/release-app/server/system/8.3')
   assert.equal(entries[1].path, raw[1].path)
 })

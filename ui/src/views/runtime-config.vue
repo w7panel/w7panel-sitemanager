@@ -63,10 +63,9 @@ import { ElMessageBox } from 'element-plus'
 import panelAxios from '@/utils/panel'
 import { loadSiteApplication, readSiteService, resourcePaths } from '@/utils/site-application'
 import DomainConfig from '@/components/site/DomainConfig.vue'
-import { groupLabels, loadImageMetadata, startupDraft, resolveStartup, portRows, runtimePortDraft, buildRuntimePlan, deploymentPatch, serviceBody, servicePatch } from '@/utils/runtime-config'
+import { ROOTFS_ANNOTATION, groupLabels, loadImageMetadata, startupDraft, resolveStartup, portRows, runtimePortDraft, buildRuntimePlan, deploymentPatch, serviceBody, servicePatch } from '@/utils/runtime-config'
 import { RESTART_ID, RESTART_PATCH_OPTIONS, restartBlockReason, restartPatch, waitForRestart } from '@/utils/site-restart'
 
-const ROOTFS_ANNOTATION = 'sysbox/rootfs-rw-layer'
 const PATCH_OPTIONS = { headers: { 'Content-Type': 'application/json-patch+json' } }
 const CLEANUP_MOUNT_PATH = '/www/server'
 const CLEANUP_IMAGE = 'busybox:1.37.0'
@@ -282,12 +281,10 @@ export default {
       try {
         const entries = typeof raw === 'string' ? JSON.parse(raw) : raw
         if (!Array.isArray(entries)) return annotations
-        annotations[ROOTFS_ANNOTATION] = JSON.stringify(entries.map(entry => ({
-          ...entry,
-          path: entry.name === this.containerName
-            ? `www/${this.release}/server/system/${version}`
-            : entry.path
-        })))
+        annotations[ROOTFS_ANNOTATION] = JSON.stringify(entries.map(entry => {
+          if (entry.name !== this.containerName) return entry
+          return { name: entry.name, volumeName: entry.volumeName, path: `www/${this.release}/server/system/${version}` }
+        }))
       } catch {
         // Keep an unrecognised annotation untouched.
       }
