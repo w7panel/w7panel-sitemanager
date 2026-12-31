@@ -63,7 +63,7 @@ import { ElMessageBox } from 'element-plus'
 import panelAxios from '@/utils/panel'
 import { loadSiteApplication, readSiteService, resourcePaths } from '@/utils/site-application'
 import DomainConfig from '@/components/site/DomainConfig.vue'
-import { ROOTFS_ANNOTATION, groupLabels, loadImageMetadata, startupDraft, resolveStartup, portRows, runtimePortDraft, buildRuntimePlan, deploymentPatch, serviceBody, servicePatch } from '@/utils/runtime-config'
+import { ROOTFS_ANNOTATION, rootfsAnnotationKeys, groupLabels, loadImageMetadata, startupDraft, resolveStartup, portRows, runtimePortDraft, buildRuntimePlan, deploymentPatch, serviceBody, servicePatch } from '@/utils/runtime-config'
 import { RESTART_ID, RESTART_PATCH_OPTIONS, restartBlockReason, restartPatch, waitForRestart } from '@/utils/site-restart'
 
 const PATCH_OPTIONS = { headers: { 'Content-Type': 'application/json-patch+json' } }
@@ -276,23 +276,27 @@ export default {
       return this.imageTemplate.replaceAll('{version}', version)
     },
     updateRootfsPath(annotations, version) {
-      const raw = annotations[ROOTFS_ANNOTATION]
-      if (!raw) return annotations
+      const [key] = rootfsAnnotationKeys(annotations)
+      if (!key) return annotations
+      const raw = annotations[key]
       try {
         const entries = typeof raw === 'string' ? JSON.parse(raw) : raw
         if (!Array.isArray(entries)) return annotations
-        annotations[ROOTFS_ANNOTATION] = JSON.stringify(entries.map(entry => {
+        annotations[key] = JSON.stringify(entries.map(entry => {
           if (entry.name !== this.containerName) return entry
-          return { name: entry.name, volumeName: entry.volumeName, path: `www/${this.release}/server/system/${version}` }
+          const path = `www/${this.release}/server/system/${version}`
+          if (key !== ROOTFS_ANNOTATION) return { ...entry, path }
+          return { name: entry.name, volumeName: entry.volumeName, path }
         }))
       } catch {
         // Keep an unrecognised annotation untouched.
       }
       return annotations
     },
-    rootfsEntries(annotations) {
+    rootfsEntries(annotations, key = rootfsAnnotationKeys(annotations)[0]) {
+      if (!key) return []
       try {
-        const raw = annotations?.[ROOTFS_ANNOTATION]
+        const raw = annotations[key]
         const entries = typeof raw === 'string' ? JSON.parse(raw) : raw
         return Array.isArray(entries)
           ? entries.map(entry => ({
@@ -305,8 +309,8 @@ export default {
         return []
       }
     },
-    rootfsPaths(annotations) {
-      return this.rootfsEntries(annotations).map(entry => entry.path)
+    rootfsPaths(annotations, key) {
+      return this.rootfsEntries(annotations, key).map(entry => entry.path)
     },
     async waitForRollout() {
       const generation = this.deployment?.metadata?.generation
@@ -351,7 +355,7 @@ export default {
       }
     },
     async cleanupOldRootfs(oldEntries, newAnnotations, deployment) {
-      const newPaths = new Set(this.rootfsPaths(newAnnotations))
+      const newPaths = new Set(rootfsAnnotationKeys(newAnnotations).flatMap(key => this.rootfsPaths(newAnnotations, key)))
       const prefix = `www/${this.release}/server/system/`
       const staleEntries = oldEntries.filter(entry =>
         entry.name === this.containerName && !newPaths.has(entry.path)
@@ -485,8 +489,9 @@ export default {
         let annotations
         if (versionChanged) {
           annotations = { ...oldAnnotations }
-          const appGroupRootfs = this.appGroup?.metadata?.annotations?.[ROOTFS_ANNOTATION]
-          if (!annotations[ROOTFS_ANNOTATION] && appGroupRootfs !== undefined && appGroupRootfs !== null) annotations[ROOTFS_ANNOTATION] = appGroupRootfs
+          const groupAnnotations = this.appGroup?.metadata?.annotations
+          const [groupKey] = rootfsAnnotationKeys(groupAnnotations)
+          if (groupKey && !rootfsAnnotationKeys(annotations).length) annotations[groupKey] = groupAnnotations[groupKey]
           this.updateRootfsPath(annotations, this.selectedVersion)
         }
         this.savingPhase = '更新应用容器和配置保留标记'

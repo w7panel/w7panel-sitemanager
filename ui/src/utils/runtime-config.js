@@ -29,6 +29,13 @@ export function resolveStartup(draft) {
 }
 
 export const ROOTFS_ANNOTATION = 'sysrunc.io/rootfs-rw-layer'
+const rootfsKeys = [ROOTFS_ANNOTATION, 'sysbox/rootfs-rw-layer']
+
+// Prefer sysrunc for edits, but keep every referenced directory during cleanup.
+export function rootfsAnnotationKeys(annotations) {
+  return rootfsKeys.filter(key => String(annotations?.[key] ?? '').trim() !== '')
+}
+
 export const RUNTIME_CONFIG = 'addon.w7panel.com/tradition-runtime-config'
 const previousRuntimeKeys = ['w7panel.com/tradition-runtime-config', 'w7.cc/tradition-runtime-config']
 

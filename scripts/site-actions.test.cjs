@@ -861,10 +861,12 @@ test('environment skips the image build only when the Pod has a non-empty rootfs
   })('views/environment.vue').default
   const ctx = { ...component.methods }
   const layer = { name: 'php', volumeName: 'site-storage', path: 'www/site/server/system/8.2' }
-  for (const [value, expected] of [[JSON.stringify([layer]), true], [' ', false], [undefined, false]]) {
-    const annotations = { 'sysrunc.io/rootfs-rw-layer': value }
-    ctx.getYamlInfo({ spec: { template: { metadata: { annotations }, spec: { containers: [{ name: 'php', image: 'php:8.2' }] } } } })
-    assert.equal(ctx.skipImageBuild, expected)
+  for (const key of ['sysrunc.io/rootfs-rw-layer', 'sysbox/rootfs-rw-layer']) {
+    for (const [value, expected] of [[JSON.stringify([layer]), true], [' ', false], [undefined, false]]) {
+      const annotations = { [key]: value }
+      ctx.getYamlInfo({ spec: { template: { metadata: { annotations }, spec: { containers: [{ name: 'php', image: 'php:8.2' }] } } } })
+      assert.equal(ctx.skipImageBuild, expected)
+    }
   }
 })
 
@@ -880,6 +882,25 @@ test('runtime rootfs follows the shared system directory and retains other conta
     { name: 'php', volumeName: 'site-storage', path: 'www/site/server/system/8.3' },
     { name: 'helper', volumeName: 'site-storage', path: 'helper/rootfs' }
   ])
+})
+
+test('runtime prefers sysrunc and protects paths still referenced by the legacy annotation', async () => {
+  const component = loader({}, { 'element-plus': { ElMessageBox: {} } })('views/runtime-config.vue').default
+  const ctx = { ...component.methods, release: 'site', containerName: 'php' }
+  const current = 'sysrunc.io/rootfs-rw-layer'
+  const legacy = 'sysbox/rootfs-rw-layer'
+  const layer = { name: 'php', volumeName: 'site-storage', path: 'www/site/server/system/8.2' }
+  const old = JSON.stringify([{ ...layer, persistentSpecialMounts: true }])
+  const annotations = { [legacy]: old, [current]: JSON.stringify([layer]) }
+  const before = ctx.rootfsEntries(annotations)
+  assert.deepEqual(copy(before), [layer])
+  ctx.updateRootfsPath(annotations, '8.3')
+  assert.equal(annotations[legacy], old)
+  assert.deepEqual(copy(ctx.rootfsPaths(annotations)), ['www/site/server/system/8.3'])
+  await ctx.cleanupOldRootfs(before, annotations, {})
+
+  ctx.deployment = { spec: { template: { metadata: { annotations: { [current]: ' ', [legacy]: old } } } } }
+  assert.deepEqual(copy(component.computed.systemDiskPaths.call(ctx)), [layer.path])
 })
 
 test('rootfs cleanup deletes only the selected container old version within its release', async () => {

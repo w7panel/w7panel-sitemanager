@@ -188,7 +188,7 @@
     </main>
 </template>
 <script>
-import { ROOTFS_ANNOTATION, loadImageMetadata } from '@/utils/runtime-config'
+import { rootfsAnnotationKeys, loadImageMetadata } from '@/utils/runtime-config'
 import Extensions from '@/components/environment/Extensions.vue';
 import DisableFunctions from '@/components/environment/DisableFunctions.vue';
 import panelAxios from "@/utils/panel";
@@ -429,10 +429,7 @@ export default {
                 this.imageName = this.imageName.replace(/-\d+$/, '')
             }
             const podAnnotations = deployment.spec?.template?.metadata?.annotations || {}
-            const rootfsRwLayer = podAnnotations[ROOTFS_ANNOTATION]
-            this.skipImageBuild = rootfsRwLayer !== undefined
-                && rootfsRwLayer !== null
-                && String(rootfsRwLayer).trim() !== ''
+            this.skipImageBuild = rootfsAnnotationKeys(podAnnotations).length > 0
             const annotations = deployment.metadata?.annotations || {}
             this.pushImageName = annotations['w7.cc/push-image-name'] || ''
             this.customCommands = annotations['w7.cc/dockerfile_custom_commands'] || ''

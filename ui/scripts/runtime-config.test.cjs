@@ -147,7 +147,7 @@ async function componentHarness(api) {
   const source = fs.readFileSync(componentPath, 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1]
     .replace(/^import .*$/gm, '').replace('export default', 'return')
   const { readSiteService } = await import('data:text/javascript;base64,' + fs.readFileSync(path.join(path.dirname(sourcePath), 'site-application.js')).toString('base64'))
-  const helpers = ['ROOTFS_ANNOTATION', 'startupDraft', 'resolveStartup', 'portRows', 'runtimePortDraft', 'buildRuntimePlan', 'deploymentPatch', 'serviceBody', 'servicePatch']
+  const helpers = ['ROOTFS_ANNOTATION', 'rootfsAnnotationKeys', 'startupDraft', 'resolveStartup', 'portRows', 'runtimePortDraft', 'buildRuntimePlan', 'deploymentPatch', 'serviceBody', 'servicePatch']
   const component = new Function('DomainConfig', 'panelAxios', 'ElMessageBox', 'readSiteService', ...helpers, source)({}, api, { confirm: async () => {} }, readSiteService, ...helpers.map(key => m[key]))
   const context = { directory: null, group: 'group-app', release: 'release-app', namespace: 'default', ownerNamespace: 'default' }
   const ctx = { ...component.data(), ...component.methods, context, $refs: {}, $emit() {}, paths: { deployments: '/deployments', services: '/services' }, release: 'release-app', $message: { error() {}, info() {}, success() {} } }
@@ -224,6 +224,42 @@ test('rootfs version changes affect only the selected container', async () => {
   const entries = JSON.parse(ctx.updateRootfsPath(annotations, '8.3')['sysrunc.io/rootfs-rw-layer'])
   assert.equal(entries[0].path, 'www/release-app/server/system/8.3')
   assert.equal(entries[1].path, raw[1].path)
+})
+
+test('legacy rootfs saves keep the original key and fields on the Pod or AppGroup fallback', async () => {
+  const legacy = 'sysbox/rootfs-rw-layer'
+  const current = 'sysrunc.io/rootfs-rw-layer'
+  const layer = { name: 'php', volumeName: 'site-storage', path: 'www/release-app/server/system/8.2', persistentSpecialMounts: true }
+  const helper = { name: 'sidecar', volumeName: 'data', path: 'helper/rootfs' }
+  const original = JSON.stringify([layer, helper])
+  for (const fromGroup of [false, true]) {
+    let patch, cleanup
+    const dep = clone(deployment)
+    const annotations = dep.spec.template.metadata.annotations
+    annotations.unrelated = 'keep'
+    if (!fromGroup) annotations[legacy] = original
+    const ctx = await componentHarness({
+      get: async () => ({ data: clone(dep) }),
+      patch: async (_, body) => { patch = body; return { data: clone(dep) } }
+    })
+    ctx.deployment = dep
+    ctx.appGroup = { metadata: { annotations: fromGroup ? { [legacy]: original } : { [current]: '[]' } } }
+    ctx.ports[0].containerPort = 9000
+    ctx.versionChanged = true
+    ctx.versions = ['8.2', '8.3']
+    ctx.selectedVersion = '8.3'
+    ctx.imageTemplate = 'php:{version}-fpm'
+    ctx.systemDiskPaths = [layer.path]
+    ctx.cleanupOldRootfs = async entries => { cleanup = entries }
+    await ctx.saveRuntime()
+    assert.equal(ctx.saveError, '')
+    const saved = patch.find(op => op.path === '/spec/template/metadata/annotations').value
+    assert.equal(saved.unrelated, 'keep')
+    assert.equal(saved[current], undefined)
+    assert.deepEqual(JSON.parse(saved[legacy]), [{ ...layer, path: 'www/release-app/server/system/8.3' }, helper])
+    assert.deepEqual(cleanup, fromGroup ? [] : [layer, helper])
+    assert.equal(annotations[legacy], fromGroup ? undefined : original)
+  }
 })
 
 test('startup form shows a plain command and preserves untouched argv exactly', async () => {
